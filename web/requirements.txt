@@ -1,0 +1,20 @@
+# Runtime pins for the web UI and the provisioner's --remote mode (paramiko).
+# Exact versions; the set was resolved together and tested with the suite in tests/.
+annotated-types==0.8.0
+anyio==4.16.0
+bcrypt==5.1.0
+cffi==2.1.1
+click==8.5.1
+cryptography==51.0.1
+fastapi==0.165.2
+h11==0.16.0
+idna==3.21
+paramiko==5.1.0
+pycparser==3.12
+pydantic==2.14.4
+pydantic_core==2.50.5
+PyNaCl==1.6.2
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.55.0

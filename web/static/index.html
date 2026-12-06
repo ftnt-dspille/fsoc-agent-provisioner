@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FortiSOC Agent Provisioning</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="container">
+  <header class="topbar">
+    <div>
+      <h1>FortiSOC Agent Provisioning</h1>
+      <p class="subtitle">Provision an automation agent and manage its connectors.</p>
+    </div>
+    <div class="row" id="navRow" hidden>
+      <div class="tabs">
+        <button type="button" class="tab active" data-view="provisionView">Provision</button>
+        <button type="button" class="tab" data-view="manageView">Manage</button>
+      </div>
+      <button type="button" class="btn btn-ghost" id="logoutBtn">Log out</button>
+    </div>
+  </header>
+
+  <!-- Login -->
+  <div class="card login-card view" id="loginView" hidden>
+    <h2>Log in</h2>
+    <form id="loginForm" novalidate>
+      <label class="field full">
+        <span class="lbl">Admin password</span>
+        <input type="password" id="loginPassword" autocomplete="current-password" required maxlength="1024">
+        <span class="field-msg" id="loginMsg"></span>
+      </label>
+      <div class="actions">
+        <button type="submit" class="btn btn-primary" id="loginBtn">Log in</button>
+      </div>
+    </form>
+    <p class="muted">The password is set with PROVISIONER_ADMIN_PASSWORD (or was generated on first start and printed to the server log).</p>
+  </div>
+
+  <!-- Provision -->
+  <div class="view" id="provisionView" hidden>
+    <div class="card" id="loadingCard">
+      <div class="row"><div style="width:20px; height:20px; border:2px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin 0.8s linear infinite;"></div>
+      <p class="muted" style="margin:0;">Checking agent status...</p></div>
+    </div>
+
+    <div class="card" id="connectedCard" hidden>
+      <div class="row" style="margin-bottom:12px;">
+        <span class="pill ok">Remote Node Connected</span>
+        <span class="muted">Agent <code class="agent-name-value" id="connectedName"></code> on <code id="connectedHost"></code></span>
+      </div>
+      <p class="muted">Open the <strong>Manage</strong> tab to see this agent's connectors, install more, or change their configurations.</p>
+      <div class="actions">
+        <button type="button" class="btn btn-ghost" id="reconfigureBtn">Provision another agent</button>
+        <button type="button" class="btn btn-ghost" id="showLogsBtn" hidden>Show details</button>
+      </div>
+    </div>
+
+    <div class="card" id="formCard" hidden>
+      <h2>Provisioning</h2>
+      <form id="provisionForm" novalidate>
+        <div class="section-title"><span class="num">1</span> Connect to FortiSOC</div>
+        <div class="grid">
+          <label class="field full">
+            <span class="lbl">FortiSOC URL<span class="req">*</span></span>
+            <input type="text" id="fsoc_host" placeholder="fortisoc.example.com" autocomplete="off" required>
+          </label>
+          <label class="field full">
+            <span class="lbl">API key<span class="req">*</span></span>
+            <div class="input-wrap">
+              <input type="password" id="fsoc_api_key" placeholder="API key (SOC Team + Full Admin)" autocomplete="off">
+              <button type="button" class="toggle-vis" data-target="fsoc_api_key">show</button>
+            </div>
+            <span class="field-msg" id="connMsg"></span>
+          </label>
+        </div>
+
+        <div class="section-title" id="vmTitle"><span class="num">2</span> Agent VM</div>
+        <div class="grid" id="vmGrid">
+          <label class="field">
+            <span class="lbl">Agent VM host<span class="req">*</span></span>
+            <input type="text" id="agent_host" placeholder="agent.example.com" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="lbl">SSH user</span>
+            <input type="text" id="ssh_user" value="root" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="lbl">SSH password<span class="req">*</span></span>
+            <div class="input-wrap">
+              <input type="password" id="ssh_password" autocomplete="new-password">
+              <button type="button" class="toggle-vis" data-target="ssh_password">show</button>
+            </div>
+            <span class="field-msg">Used for this run only. It is never saved.</span>
+          </label>
+          <label class="field">
+            <span class="lbl">sudo password <span class="hint">(if different)</span></span>
+            <div class="input-wrap">
+              <input type="password" id="sudo_password" autocomplete="new-password">
+              <button type="button" class="toggle-vis" data-target="sudo_password">show</button>
+            </div>
+          </label>
+        </div>
+
+        <div class="section-title"><span class="num">3</span> Name this agent</div>
+        <div class="grid">
+          <label class="field full">
+            <span class="lbl">Agent name<span class="req">*</span></span>
+            <input type="text" id="agent_name" placeholder="e.g. student01-agent" autocomplete="off" required maxlength="64">
+            <span class="field-msg" id="nameMsg">Must be unique on the FortiSOC.</span>
+          </label>
+        </div>
+
+        <div class="section-title"><span class="num">4</span> Connectors <span class="hint">optional, installed on the agent</span></div>
+        <input type="text" id="connFilter" class="conn-filter" placeholder="Filter connectors" autocomplete="off" disabled>
+        <div class="conn-list" id="connList"><div class="empty">Connect to FortiSOC to load its connectors.</div></div>
+        <div class="conn-note" id="connNote"></div>
+        <span class="field-msg" id="connectorsMsg"></span>
+
+        <button type="button" class="advanced-toggle" id="advancedToggle">
+          <span class="arrow">&#9654;</span> Advanced settings
+        </button>
+        <div class="advanced-body" id="advancedBody">
+          <label class="checkbox-row full">
+            <input type="checkbox" id="force">
+            Clean reinstall: remove the agent already on this VM instead of updating it
+          </label>
+        </div>
+
+        <div class="actions">
+          <button type="submit" class="btn btn-primary" id="provisionBtn">Provision agent</button>
+          <button type="button" class="btn btn-ghost" id="resetBtn" hidden>Start new run</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" id="statusCard" hidden>
+      <div class="status-row">
+        <span class="badge pending" id="statusBadge">pending</span>
+        <span class="session-id">session <code id="sessionIdText">&mdash;</code></span>
+      </div>
+      <div id="runAgentName" hidden class="notice">
+        Agent name: <code class="agent-name-value"></code>. Look for this name in FortiSOC under <strong>Settings &rarr; Agent Configurations &rarr; Agents</strong>.
+      </div>
+      <div class="stepper" id="stepper">
+        <div class="step" data-level="1"><div class="dot">1</div><div class="label">Connecting</div></div>
+        <div class="step" data-level="2"><div class="dot">2</div><div class="label">Creating agent</div></div>
+        <div class="step" data-level="3"><div class="dot">3</div><div class="label" id="step3label">Installing</div></div>
+        <div class="step" data-level="4"><div class="dot">4</div><div class="label">Verifying</div></div>
+        <div class="step" data-level="5"><div class="dot">5</div><div class="label" id="step5label">Done</div></div>
+      </div>
+      <div class="log-header">
+        <h2>Live log</h2>
+        <label class="autoscroll-toggle"><input type="checkbox" id="autoscroll" checked> auto-scroll</label>
+      </div>
+      <div class="log" id="logArea"></div>
+    </div>
+  </div>
+
+  <!-- Manage -->
+  <div class="view" id="manageView" hidden>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">Agents on FortiSOC</h2>
+        <button type="button" class="btn btn-ghost btn-small" id="refreshAgentsBtn">Refresh</button>
+      </div>
+      <div class="notice" id="manageNotice" hidden></div>
+      <table class="list" id="agentTable">
+        <thead><tr><th>Name</th><th>Health</th><th>Last answered</th><th></th></tr></thead>
+        <tbody id="agentRows"><tr><td colspan="4" class="muted">Loading...</td></tr></tbody>
+      </table>
+      <p class="muted" style="margin-bottom:0;">Health is a status field. "Last answered" is the agent's most recent reply to a check, so it shows whether the agent is really reachable. Use <strong>Check now</strong> to ask it to answer.</p>
+    </div>
+
+    <div class="card" id="agentCard" hidden>
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">Connectors on <span id="agentTitle"></span></h2>
+        <button type="button" class="btn btn-ghost btn-small" id="refreshConnectorsBtn">Refresh</button>
+      </div>
+      <table class="list" id="connectorTable">
+        <thead><tr><th>Connector</th><th>Version</th><th>Status</th><th>Configurations</th><th></th></tr></thead>
+        <tbody id="connectorRows"></tbody>
+      </table>
+      <div class="sub">Install a connector on this agent</div>
+      <div class="row">
+        <select id="catalogSelect" class="inline"><option value="">Loading catalog...</option></select>
+        <button type="button" class="btn btn-primary btn-small" id="installBtn" disabled>Install on agent</button>
+      </div>
+      <div class="notice" id="jobNotice" hidden></div>
+      <p class="muted">Removing a connector is not offered here: uninstalling from an agent that is offline does not work on FortiSOC. Remove it from the agent's page in FortiSOC when the agent is online.</p>
+    </div>
+
+    <div class="card" id="configCard" hidden>
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">Configurations: <span id="configConnector"></span></h2>
+        <button type="button" class="btn btn-ghost btn-small" id="closeConfigBtn">Close</button>
+      </div>
+      <table class="list" id="configTable">
+        <thead><tr><th>Name</th><th>Default</th><th></th></tr></thead>
+        <tbody id="configRows"></tbody>
+      </table>
+      <div class="row" style="margin-top:12px;">
+        <button type="button" class="btn btn-primary btn-small" id="newConfigBtn">New configuration</button>
+      </div>
+      <div id="configForm" class="cfg-form" hidden>
+        <div class="sub" id="configFormTitle"></div>
+        <form id="configFormEl" novalidate>
+          <div class="grid" id="configFields"></div>
+          <div class="notice err" id="configFormMsg" hidden></div>
+          <div class="actions">
+            <button type="submit" class="btn btn-primary" id="configSaveBtn">Save</button>
+            <button type="button" class="btn btn-ghost" id="configCancelBtn">Cancel</button>
+          </div>
+        </form>
+      </div>
+      <div class="notice" id="configNotice" hidden></div>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

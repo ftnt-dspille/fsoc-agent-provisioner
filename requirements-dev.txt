@@ -1,0 +1,4 @@
+# Test dependencies (the web UI's test client uses httpx).
+-r web/requirements.txt
+httpx==0.29.0
+pytest==9.2.0

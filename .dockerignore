@@ -1,0 +1,12 @@
+.git
+.venv
+.pytest_cache
+**/__pycache__
+tests
+dev
+docs
+ansible
+data
+*.log
+.env
+.env.*

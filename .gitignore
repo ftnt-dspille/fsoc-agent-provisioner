@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Secrets and local state: never commit these
+.env
+.env.*
+!.env.example
+data/
+*.key
+*.pem
+*.crt
+
+# Run output
+*.log
+provision-fsoc-agent-*.log
+output/
+*.bin
+
+# OS
+.DS_Store

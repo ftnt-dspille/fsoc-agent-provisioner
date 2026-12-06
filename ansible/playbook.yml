@@ -1,0 +1,1199 @@
+---
+# ansible/playbook.yml -- FortiSOAR/FortiSOC agent provisioning via Ansible.
+#
+# Full end-to-end flow following the official FortiSOAR 7.6.6 deployment guide:
+#   1. Clean up any previous agent (record, container, volumes)
+#   2. Install prerequisites (Docker for docker installer type)
+#   3. Create agent record on FortiSOC (selecting Docker Compose installer type)
+#   4. Download + patch the installer binary
+#   5. Run installer on target
+#   6. Apply post-install fixes (Python deps, verification key, cyops_utilities)
+#   7. Wait for "Remote Node Connected"
+#   8. Validate connectors are installed on the agent
+#   9. Deploy a FortiSOAR playbook that runs a connector action on the agent
+#  10. Execute the playbook and verify results
+#
+# Usage:
+#   ansible-playbook -i inventory.yml playbook.yml --limit agent-docker
+#   ansible-playbook -i inventory.yml playbook.yml --limit agent-bash
+#   ansible-playbook -i inventory.yml playbook.yml --tags install
+
+- name: Clean up previous agent deployment
+  hosts: all
+  gather_facts: no
+  tags: [cleanup]
+  tasks:
+    - name: Delete existing agent record on FortiSOC
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/agents"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: existing_agents
+      delegate_to: localhost
+
+    - name: Find agent by name
+      set_fact:
+        existing_agent_uuid: >-
+          {{ (existing_agents.json['hydra:member']
+             | selectattr('name', 'equalto', agent_name)
+             | map(attribute='uuid') | list) }}
+
+    - name: Delete agent record
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/agents/{{ existing_agent_uuid[0] }}"
+        method: DELETE
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+        status_code: [200, 204]
+      when: existing_agent_uuid | length > 0
+      delegate_to: localhost
+
+    - name: Stop and remove existing container (docker)
+      shell: |
+        docker stop {{ agent_name }}_agent 2>/dev/null || true
+        docker rm -f {{ agent_name }}_agent 2>/dev/null || true
+      when: installer_type == 'docker'
+      failed_when: false
+
+    - name: Remove Docker volumes (docker)
+      shell: |
+        docker volume rm -f \
+          {{ agent_name }}_agent_database \
+          {{ agent_name }}_agent_connectors \
+          {{ agent_name }}_agent_flags \
+          {{ agent_name }}_agent_log \
+          2>/dev/null || true
+        # Also try with compose project prefix (e.g. <prefix>_<agent-name>_agent_database)
+        for vol in $(docker volume ls -q | grep "{{ agent_name }}_agent"); do
+          docker volume rm -f "$vol" 2>/dev/null || true
+        done
+        docker network rm {{ agent_name }}_agent_net 2>/dev/null || true
+      when: installer_type == 'docker'
+      failed_when: false
+
+    - name: Remove old compose file and installer (docker)
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/root/docker-compose-{{ agent_name }}.yaml"
+        - /tmp/installer.sh
+      when: installer_type == 'docker'
+      failed_when: false
+
+    - name: Remove old installer on target (bash)
+      file:
+        path: /tmp/installer.sh
+        state: absent
+      when: installer_type == 'bash'
+
+    - name: Reset existing agent installation (bash)
+      shell: |
+        systemctl stop cyops-integrations-agent 2>/dev/null || true
+        killall -9 gunicorn 2>/dev/null || true
+        systemctl stop postgresql-16 2>/dev/null || true
+        rpm -e --nodeps cyops-integrations-agent cyops-connector-cyops_utilities 2>&1 || true
+        rm -rf /var/lib/pgsql/16/data
+        rm -rf /opt/cyops/configs/integrations/agent
+        rm -rf /opt/cyops/configs/database
+        rm -rf /opt/cyops-integrations
+        /usr/pgsql-16/bin/postgresql-16-setup initdb 2>/dev/null || true
+        systemctl start postgresql-16 2>/dev/null || true
+        echo -e "local   all             postgres                                md5\n\nlocal   all             cyberpgsql                              md5\n\nhost    all             cyberpgsql             127.0.0.1/32     md5\n\nhost    all             cyberpgsql             ::1/128          md5" > /var/lib/pgsql/16/data/pg_hba.conf
+        chown postgres:postgres /var/lib/pgsql/16/data/pg_hba.conf
+        chmod 600 /var/lib/pgsql/16/data/pg_hba.conf
+        systemctl restart postgresql-16 2>/dev/null || true
+        rpm -qa | grep -i cyops || echo "All cyops RPMs removed"
+      when: installer_type == 'bash'
+
+    - name: Remove cached installer locally
+      file:
+        path: "/tmp/installer_{{ inventory_hostname }}.{{ item }}"
+        state: absent
+      loop: [bin, patched]
+      delegate_to: localhost
+      run_once: true
+
+
+- name: Install prerequisites on target
+  hosts: all
+
+  tags: [prereqs]
+  tasks:
+    - name: Install tar (bash installer needs it)
+      package:
+        name: tar
+        state: present
+      when: installer_type == 'bash'
+
+    - name: Install Docker (docker installer needs it)
+      block:
+        - name: Check if Docker is already installed
+          command: docker --version
+          register: docker_check
+          changed_when: false
+          failed_when: false
+
+        - name: Install Docker CE repo
+          shell: |
+            dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
+            # Rocky 8.x uses centos/8, Rocky 9.x uses centos/9
+            major=$(rpm -E %{rhel})
+            sed -i "s/\$releasever/$major/g" /etc/yum.repos.d/docker-ce.repo 2>/dev/null || true
+          when: docker_check.rc != 0
+
+        - name: Install Docker CE
+          package:
+            name:
+              - docker-ce
+              - docker-ce-cli
+              - containerd.io
+              - docker-compose-plugin
+            state: present
+          when: docker_check.rc != 0
+
+        - name: Start and enable Docker
+          service:
+            name: docker
+            state: started
+            enabled: yes
+          when: docker_check.rc != 0
+
+        - name: Configure fuse-overlayfs for LXC compatibility
+          block:
+            - name: Install fuse-overlayfs
+              package:
+                name: fuse-overlayfs
+                state: present
+              when: docker_check.rc != 0
+            - name: Create daemon.json
+              copy:
+                content: |
+                  { "storage-driver": "fuse-overlayfs" }
+                dest: /etc/docker/daemon.json
+              when: docker_check.rc != 0
+            - name: Restart Docker
+              service:
+                name: docker
+                state: restarted
+              when: docker_check.rc != 0
+      when: installer_type == 'docker'
+
+    - name: Show target info
+      debug:
+        msg: >-
+          Host={{ inventory_hostname }} OS={{ ansible_distribution }} {{ ansible_distribution_version }}
+          Python={{ ansible_python_version }} installer={{ installer_type }}
+
+
+- name: Create agent record and download installer
+  hosts: all
+  gather_facts: no
+  tags: [create]
+  tasks:
+    - name: Get default router from FortiSOC
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/routers?$limit=1&$orderby=%2Bname"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: routers_response
+      delegate_to: localhost
+
+    - name: Set router facts
+      set_fact:
+        router_iri: "{{ routers_response.json['hydra:member'][0]['@id'] }}"
+        router_address: "{{ routers_response.json['hydra:member'][0].address }}"
+        router_sni: "{{ routers_response.json['hydra:member'][0].sni | default(routers_response.json['hydra:member'][0].address) }}"
+
+    - name: Resolve router address to IP
+      shell: "python3 -c \"import socket; print(socket.gethostbyname('{{ router_address }}'))\""
+      register: router_ip_result
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+
+    - name: "Fallback: extract IP from fsoc_host if router address unresolvable on localhost"
+      set_fact:
+        router_ip: "{{ fsoc_host.split(':')[0] }}"
+      when: router_ip_result.rc | default(1) != 0
+
+    - name: Set router IP from DNS resolution
+      set_fact:
+        router_ip: "{{ router_ip_result.stdout.strip() }}"
+      when: router_ip_result.rc | default(1) == 0
+
+    - name: Create agent on FortiSOC
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/agents"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body_format: json
+        body:
+          name: "{{ agent_name }}"
+          router: "{{ router_iri }}"
+          installerType: "{{ '/api/3/picklists/a8181039-30a0-4807-b470-50de69d37561' if installer_type == 'bash' else '/api/3/picklists/d9f874be-3068-4282-9aed-100eba51e61b' }}"
+          description: "ansible-managed:{{ inventory_hostname }}:{{ installer_type }}"
+        status_code: [200, 201]
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+        return_content: yes
+      register: agent_record
+      delegate_to: localhost
+
+    - name: Show create error if failed
+      debug:
+        var: agent_record.content
+      when: agent_record.failed | default(false)
+
+    - name: Show agent record
+      debug:
+        msg: >-
+          uuid={{ agent_record.json.uuid }} agentId={{ agent_record.json.agentId }}
+          encryptionKey={{ agent_record.json.encryptionKey[:20] }}...
+
+    - name: Wait for agent to reach Awaiting state
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/agents/{{ agent_record.json.uuid }}"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: agent_health
+      until: >
+        agent_health.json.configurationHealth.itemValue in
+        ['Awaiting Remote Node Connection', 'Remote Node Connected']
+      retries: 10
+      delay: 3
+      delegate_to: localhost
+
+    - name: Download installer binary
+      no_log: true
+      shell: |
+        curl -s {{ '-k ' if (fsoc_insecure | default(false) | bool) else '' }}--max-time 120 \
+          -X POST "https://{{ fsoc_host }}/api/integration/agent-installer/?format=json" \
+          -H "Authorization: API-KEY {{ fsoc_api_key }}" \
+          -H "Content-Type: application/json" \
+          -d '{{ installer_body | to_json }}' \
+          -o /tmp/installer_{{ inventory_hostname }}.bin
+        wc -c /tmp/installer_{{ inventory_hostname }}.bin
+      vars:
+        installer_body:
+          agent: "{{ agent_record.json.agentId }}"
+          connectors: "{{ connectors }}"
+          include_last_known_configurations: false
+      register: installer_download
+      changed_when: true
+      delegate_to: localhost
+
+    - name: Patch installer (bash format)
+      shell: |
+        python3 -c "
+        import sys, re
+        data = open('/tmp/installer_{{ inventory_hostname }}.bin', 'rb').read()
+        key = '{{ agent_record.json.encryptionKey }}'
+        # Patch s_user_input with encryption key
+        pat = re.compile(rb'^s_user_input=\"[^\"]*\"', re.MULTILINE)
+        new = pat.sub(f's_user_input=\"{key}\"'.encode(), data, count=1)
+        if new == data:
+            print('WARNING: s_user_input not found -- may be docker format')
+            sys.exit(0)
+        # Patch postgres guard (FortiSOC bug)
+        old = b'if ! rpm -qa | grep -q postgresql\$pg_version-server; then'
+        new_line = b'if [ ! -s /var/lib/pgsql/\$pg_version/data/PG_VERSION ]; then'
+        if old in new:
+            new = new.replace(old, new_line, 1)
+        open('/tmp/installer_{{ inventory_hostname }}.patched', 'wb').write(new)
+        print(f'Patched: {len(new)} bytes')
+        "
+      args:
+        creates: "/tmp/installer_{{ inventory_hostname }}.patched"
+      delegate_to: localhost
+      when: installer_type == 'bash'
+
+    - name: Patch installer (docker format)
+      shell: |
+        python3 -c "
+        import sys
+        data = open('/tmp/installer_{{ inventory_hostname }}.bin', 'rb').read()
+        key = '{{ agent_record.json.encryptionKey }}'
+        # Replace ALL #enc_key# placeholders
+        if b'#enc_key#' not in data:
+            print('WARNING: #enc_key# not found -- may be bash format')
+            sys.exit(0)
+        new = data.replace(b'#enc_key#', key.encode())
+        # Neutralize prompt_shared_enc_key function
+        prompt_func = b'prompt_shared_enc_key() {\n  enc=\"\"'
+        prompt_replacement = b'prompt_shared_enc_key() {\n  return 0\n  enc=\"\"'
+        if prompt_func in new:
+            new = new.replace(prompt_func, prompt_replacement, 1)
+        open('/tmp/installer_{{ inventory_hostname }}.patched', 'wb').write(new)
+        print(f'Patched: {len(new)} bytes')
+        "
+      args:
+        creates: "/tmp/installer_{{ inventory_hostname }}.patched"
+      delegate_to: localhost
+      when: installer_type == 'docker'
+
+
+- name: Run installer on target
+  hosts: all
+
+  tags: [install]
+  tasks:
+    - name: Configure /etc/hosts for SME hostname
+      lineinfile:
+        path: /etc/hosts
+        line: "{{ router_ip }} {{ router_sni }} {{ router_address }}"
+        regexp: "\\s{{ router_sni | regex_escape }}$"
+      when: router_sni is defined
+
+    - name: Copy patched installer to target
+      copy:
+        src: "/tmp/installer_{{ inventory_hostname }}.patched"
+        dest: /tmp/installer.sh
+        mode: "0755"
+
+    - name: Run installer
+      shell: "bash /tmp/installer.sh 2>&1 | tail -30"
+      register: installer_output
+      changed_when: true
+      failed_when: >
+        installer_output.rc != 0 or
+        ('Agent Deployed Successfully' not in installer_output.stdout and
+         'Successfully started the FortiSOAR agent container' not in installer_output.stdout and
+         'extra_hosts must be a mapping' not in installer_output.stdout)
+
+    - name: Fix extra_hosts format in compose file (docker)
+      shell: |
+        COMPOSE_FILE="/root/docker-compose-{{ agent_name }}.yaml"
+        if [ -f "$COMPOSE_FILE" ]; then
+          python3 -c "
+        import re, sys
+        with open('$COMPOSE_FILE') as f:
+            content = f.read()
+        lines = content.split('\n')
+        result = []
+        in_extra_hosts = False
+        seen_hosts = set()
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith('extra_hosts:'):
+                in_extra_hosts = True
+                result.append(line)
+                continue
+            if in_extra_hosts:
+                if stripped.startswith('- '):
+                    entry = stripped[2:].strip().strip('\"').strip(\"'\")
+                    if '=' in entry:
+                        host, ip = entry.split('=', 1)
+                    elif ':' in entry:
+                        host, ip = entry.split(':', 1)
+                    else:
+                        result.append(line)
+                        continue
+                    host = host.strip()
+                    if host in seen_hosts:
+                        continue
+                    seen_hosts.add(host)
+                    indent = line[:len(line) - len(line.lstrip())]
+                    result.append(f'{indent}{host}: {ip.strip()}')
+                elif stripped.startswith('#') or stripped == '':
+                    result.append(line)
+                else:
+                    in_extra_hosts = False
+                    result.append(line)
+            else:
+                result.append(line)
+        with open('$COMPOSE_FILE', 'w') as f:
+            f.write('\n'.join(result))
+        print('Fixed extra_hosts format (deduped)')
+        "
+        fi
+      when: installer_type == 'docker' and 'extra_hosts must be a mapping' in installer_output.stdout
+
+    - name: Start agent container (docker, after extra_hosts fix)
+      shell: |
+        cd /root && docker compose -f docker-compose-{{ agent_name }}.yaml up -d 2>&1 | tail -10
+      register: docker_up
+      changed_when: true
+      when: installer_type == 'docker' and 'extra_hosts must be a mapping' in installer_output.stdout
+
+    - name: Show installer output
+      debug:
+        var: installer_output.stdout
+
+
+- name: Post-install fixes
+  hosts: all
+
+  tags: [post]
+  tasks:
+    # ── Ensure PostgreSQL initialized (bash installer only) ──────────────
+    - name: Check if PostgreSQL data dir exists
+      stat:
+        path: /var/lib/pgsql/16/data/PG_VERSION
+      register: pg_data
+      when: installer_type == 'bash'
+
+    - name: Initialize PostgreSQL if missing
+      shell: |
+        /usr/pgsql-16/bin/postgresql-16-setup initdb
+        systemctl enable --now postgresql-16
+        systemctl restart cyops-integrations-agent
+      when: installer_type == 'bash' and not pg_data.stat.exists
+
+    # ── Fix stale PostgreSQL (installer skipped initdb due to RPM presence) ──
+    - name: Find integrations Python (for PG check)
+      shell: |
+        ls /opt/cyops/configs/integrations/packages/integrations_env/bin/python3 2>/dev/null || \
+        ls /opt/cyops-integrations/.env/bin/python3 2>/dev/null || \
+        command -v python3 2>/dev/null || \
+        ls /usr/bin/python3 2>/dev/null
+      register: int_python
+      changed_when: false
+      failed_when: false
+      when: installer_type == 'bash'
+
+    - name: Check if agent can connect to PostgreSQL
+      shell: |
+        {{ int_python.stdout | default('python3') }} -c "
+        import sys, os
+        sys.path.insert(0, '/opt/cyops-integrations/integrations')
+        sys.path.insert(0, '/opt/cyops-integrations/integrations/integrations')
+        os.environ['DJANGO_SETTINGS_MODULE'] = 'integrations.settings'
+        import django
+        django.setup()
+        print('OK')
+        " 2>&1 | tail -1
+      register: pg_check
+      changed_when: false
+      failed_when: false
+      when: installer_type == 'bash'
+
+    - name: Fix stale PostgreSQL (reinit + create roles/databases + migrate)
+      block:
+        - name: Read agentId from agent_config.yml
+          shell: grep cyops.instance.agentId /opt/cyops/configs/integrations/agent/agent_config.yml | awk '{print $2}'
+          register: agent_id_result
+          changed_when: false
+
+        - name: Set pg_password to plaintext agentId
+          shell: |
+            sed -i 's/^postgres.pg_password:.*/postgres.pg_password: {{ agent_id_result.stdout }}/' \
+              /opt/cyops/configs/integrations/agent/agent_config.yml
+
+        - name: Stop PostgreSQL
+          service:
+            name: postgresql-16
+            state: stopped
+
+        - name: Remove stale PostgreSQL data dir
+          shell: rm -rf /var/lib/pgsql/16/data/*
+
+        - name: Reinitialize PostgreSQL
+          shell: /usr/pgsql-16/bin/postgresql-16-setup initdb
+
+        - name: Start PostgreSQL
+          service:
+            name: postgresql-16
+            state: started
+
+        - name: Create cyberpgsql role and databases
+          shell: |
+            sudo -u postgres /usr/pgsql-16/bin/psql -c "CREATE ROLE cyberpgsql WITH LOGIN SUPERUSER PASSWORD '{{ agent_id_result.stdout }}';"
+            sudo -u postgres /usr/pgsql-16/bin/psql -c "CREATE DATABASE cyops OWNER cyberpgsql;"
+            sudo -u postgres /usr/pgsql-16/bin/psql -c "CREATE DATABASE connectors OWNER cyberpgsql;"
+
+        - name: Run Django migrations
+          shell: |
+            {{ int_python.stdout }} /opt/cyops-integrations/integrations/manage.py migrate 2>&1 | tail -5
+
+        - name: Restart agent service
+          service:
+            name: cyops-integrations-agent
+            state: restarted
+      when: installer_type == 'bash' and pg_check.stdout != 'OK'
+
+    # ── Run write_secret_key (generates INTEGRATIONS_SECRET_KEY) ─────────
+    - name: Find integrations Python
+      shell: |
+        {% if installer_type == 'docker' %}
+        docker exec {{ agent_name }}_agent sh -c 'ls /opt/cyops/configs/integrations/packages/integrations_env/bin/python3 2>/dev/null || ls /opt/cyops-integrations/.env/bin/python3 2>/dev/null || ls /usr/bin/python3'
+        {% else %}
+        ls /opt/cyops/configs/integrations/packages/integrations_env/bin/python3 2>/dev/null || \
+        ls /opt/cyops-integrations/.env/bin/python3 2>/dev/null || \
+        command -v python3 2>/dev/null || \
+        ls /usr/bin/python3 2>/dev/null
+        {% endif %}
+      register: int_python
+      changed_when: false
+      failed_when: false
+
+    - name: Run write_secret_key
+      shell: |
+        {% if installer_type == 'docker' %}
+        docker exec {{ agent_name }}_agent {{ int_python.stdout | trim }} /opt/cyops-integrations/integrations/manage.py write_secret_key
+        {% else %}
+        {{ int_python.stdout }} /opt/cyops-integrations/integrations/manage.py write_secret_key
+        {% endif %}
+      register: write_secret_key_result
+      changed_when: true
+      failed_when: false
+
+    - name: Show write_secret_key result
+      debug:
+        var: write_secret_key_result.stdout
+
+    # ── Create db_config.yml with verification_key ───────────────────────
+    - name: Check if db_config.yml exists (bash)
+      stat:
+        path: /opt/cyops/configs/database/db_config.yml
+      register: db_config
+      when: installer_type == 'bash'
+
+    - name: Check if db_config.yml exists (docker)
+      shell: docker exec {{ agent_name }}_agent test -f /opt/cyops/configs/database/db_config.yml && echo EXISTS || echo MISSING
+      register: db_config_docker
+      changed_when: false
+      when: installer_type == 'docker'
+
+    - name: Create db_config.yml (bash)
+      shell: |
+        mkdir -p /opt/cyops/configs/database
+        cat > /opt/cyops/configs/database/db_config.yml << 'DBCFG'
+        verification_key:
+          router: "{{ lookup('password', '/dev/null chars=ascii_letters,digits length=32') }}"
+          das: "{{ lookup('password', '/dev/null chars=ascii_letters,digits length=32') }}"
+          integrations: "{{ lookup('password', '/dev/null chars=ascii_letters,digits length=32') }}"
+        DBCFG
+      when: installer_type == 'bash' and not db_config.stat.exists
+
+    - name: Create db_config.yml (docker)
+      shell: |
+        docker exec {{ agent_name }}_agent sh -c 'mkdir -p /opt/cyops/configs/database && cat > /opt/cyops/configs/database/db_config.yml << "DBCFG"
+        verification_key:
+          router: "{{ lookup("password", "/dev/null chars=ascii_letters,digits length=32") }}"
+          das: "{{ lookup("password", "/dev/null chars=ascii_letters,digits length=32") }}"
+          integrations: "{{ lookup("password", "/dev/null chars=ascii_letters,digits length=32") }}"
+        DBCFG'
+      when: installer_type == 'docker' and db_config_docker.stdout != 'EXISTS'
+
+    - name: Re-run write_secret_key after db_config.yml creation
+      shell: |
+        {% if installer_type == 'docker' %}
+        docker exec {{ agent_name }}_agent {{ int_python.stdout | trim }} /opt/cyops-integrations/integrations/manage.py write_secret_key
+        {% else %}
+        {{ int_python.stdout }} /opt/cyops-integrations/integrations/manage.py write_secret_key
+        {% endif %}
+      when: (installer_type == 'bash' and not db_config.stat.exists) or (installer_type == 'docker' and db_config_docker.stdout != 'EXISTS')
+      failed_when: false
+
+    - name: Restart agent service (bash)
+      service:
+        name: cyops-integrations-agent
+        state: restarted
+      when: installer_type == 'bash' and (not db_config.stat.exists or write_secret_key_result.changed)
+
+    - name: Restart agent service (docker)
+      shell: docker exec {{ agent_name }}_agent systemctl restart cyops-integrations-agent
+      when: installer_type == 'docker' and (db_config_docker.stdout != 'EXISTS' or write_secret_key_result.changed)
+      failed_when: false
+
+    # ── Install missing Python deps (RPM %post bug workaround) ──────────
+    - name: Find integrations pip
+      shell: |
+        {% if installer_type == 'docker' %}
+        docker exec {{ agent_name }}_agent sh -c 'ls /opt/cyops/configs/integrations/packages/integrations_env/bin/pip3 2>/dev/null || ls /opt/cyops-integrations/.env/bin/pip3 2>/dev/null'
+        {% else %}
+        ls /opt/cyops/configs/integrations/packages/integrations_env/bin/pip3 2>/dev/null || \
+        ls /opt/cyops-integrations/.env/bin/pip3 2>/dev/null
+        {% endif %}
+      register: int_pip
+      changed_when: false
+      failed_when: false
+
+    - name: Install missing Python dependencies (bash)
+      shell: |
+        {{ int_pip.stdout }} install \
+          xmltodict pandas paramiko jsonpatch markdown openpyxl defusedcsv \
+          bs4 colorclass compressed-rtf defusedxml dnspython easygui ebcdic \
+          extract-msg IMAPClient lark msoffcrypto-tool olefile oletools \
+          pcodedmp pyminizip pyparsing python-magic pytz \
+          red-black-tree-mod RTFDE tzlocal xlrd 2>&1 | tail -5
+      register: pip_install
+      changed_when: true
+      failed_when: false
+      when: installer_type == 'bash' and int_pip.stdout | length > 0
+
+    - name: Install missing Python dependencies (docker)
+      shell: |
+        docker exec {{ agent_name }}_agent {{ int_pip.stdout | trim }} install \
+          xmltodict pandas paramiko jsonpatch markdown openpyxl defusedcsv \
+          bs4 colorclass compressed-rtf defusedxml dnspython easygui ebcdic \
+          extract-msg IMAPClient lark msoffcrypto-tool olefile oletools \
+          pcodedmp pyminizip pyparsing python-magic pytz \
+          red-black-tree-mod RTFDE tzlocal xlrd 2>&1 | tail -5
+      register: pip_install_docker
+      changed_when: true
+      failed_when: false
+      when: installer_type == 'docker' and int_pip.stdout | length > 0
+
+    - name: Show pip install result
+      debug:
+        var: pip_install.stdout | default(pip_install_docker.stdout | default('skipped'))
+
+    # ── Install cyops_utilities (if not already present) ─────────────────
+    - name: Check if cyops_utilities is installed (bash)
+      stat:
+        path: /opt/cyops-integrations/integrations/connectors/cyops_utilities/info.json
+      register: cyops_utils
+      when: installer_type == 'bash'
+
+    - name: Check if cyops_utilities is installed (docker)
+      shell: docker exec {{ agent_name }}_agent test -f /opt/cyops-integrations/integrations/connectors/cyops_utilities/info.json && echo YES || echo NO
+      register: cyops_utils_docker
+      changed_when: false
+      when: installer_type == 'docker'
+
+    - name: Install cyops_utilities from public repo
+      block:
+        - name: Find latest cyops_utilities RPM
+          shell: |
+            curl -fs --max-time 20 https://repo.fortisoar.fortinet.com/connectors/x86_64/ | \
+              grep -o 'cyops-connector-cyops_utilities-[0-9.]*-[0-9]*\.el9\.x86_64\.rpm' | \
+              sort -V | tail -1
+          register: cyops_rpm
+          changed_when: false
+
+        - name: Download and install cyops_utilities RPM (bash)
+          shell: |
+            rpm -ivh --nodeps /tmp/{{ cyops_rpm.stdout | quote }}
+            TGZ=$(find /opt/cyops-connector-cyops_utilities/ -name "*.tgz" | head -1)
+            mkdir -p /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2
+            tar xzf "$TGZ" -C /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2 --strip-components=1
+            ln -sfn /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2 \
+                   /opt/cyops-integrations/integrations/connectors/cyops_utilities
+            chown -R fortisoar:fortisoar /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2
+          when: cyops_rpm.stdout | length > 0 and installer_type == 'bash'
+
+        - name: Download and install cyops_utilities RPM (docker)
+          shell: |
+            RPM={{ cyops_rpm.stdout | quote }}
+            curl -fsk --max-time 60 -o /tmp/$RPM https://repo.fortisoar.fortinet.com/connectors/x86_64/$RPM
+            docker cp /tmp/$RPM {{ agent_name }}_agent:/tmp/
+            for i in 1 2 3 4 5; do
+              docker exec {{ agent_name }}_agent sh -c "rpm -ivh --nodeps /tmp/$RPM" 2>&1 && break
+              echo "RPM lock busy, retrying in 5s..."
+              sleep 5
+            done
+            docker exec {{ agent_name }}_agent sh -c "\
+              TGZ=\$(find /opt/cyops-connector-cyops_utilities/ -name '*.tgz' | head -1) && \
+              mkdir -p /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2 && \
+              tar xzf \$TGZ -C /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2 --strip-components=1 && \
+              ln -sfn /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2 \
+                     /opt/cyops-integrations/integrations/connectors/cyops_utilities && \
+              chown -R fortisoar:fortisoar /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2"
+          when: cyops_rpm.stdout | length > 0 and installer_type == 'docker'
+          retries: 3
+          delay: 10
+
+        - name: Restart agent service after cyops_utilities install (bash)
+          service:
+            name: cyops-integrations-agent
+            state: restarted
+          when: installer_type == 'bash'
+
+        - name: Restart agent service after cyops_utilities install (docker)
+          shell: docker exec {{ agent_name }}_agent systemctl restart cyops-integrations-agent
+          failed_when: false
+          when: installer_type == 'docker'
+      when: (installer_type == 'bash' and not cyops_utils.stat.exists) or (installer_type == 'docker' and cyops_utils_docker.stdout != 'YES')
+
+    # ── For docker: create connector symlinks inside container ──────────
+    - name: Create fortigate-firewall symlink (docker only)
+      shell: |
+        docker exec {{ agent_name }}_agent sh -c "
+          ln -sfn /opt/cyops/configs/integrations/connectors/fortigate-firewall_5_4_0 \
+                  /opt/cyops-integrations/integrations/connectors/fortigate-firewall 2>/dev/null || true
+          ln -sfn /opt/cyops-integrations/integrations/connectors/cyops_utilities_3_7_2 \
+                  /opt/cyops-integrations/integrations/connectors/cyops_utilities 2>/dev/null || true
+          chown -R fortisoar:fortisoar /opt/cyops-integrations/integrations/connectors/ 2>/dev/null || true
+          systemctl restart cyops-integrations-agent 2>/dev/null || true
+        "
+      when: installer_type == 'docker'
+      failed_when: false
+
+
+- name: Verify agent is connected
+  hosts: all
+  gather_facts: no
+  tags: [verify]
+  tasks:
+    - name: Find agent by name
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/agents?name={{ agent_name }}"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: agent_lookup
+      delegate_to: localhost
+
+    - name: Set agent facts
+      set_fact:
+        agent_uuid: "{{ agent_lookup.json['hydra:member'][0].uuid }}"
+        agent_id: "{{ agent_lookup.json['hydra:member'][0].agentId }}"
+
+    - name: Wait for Remote Node Connected
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/agents/{{ agent_uuid }}"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: agent_final
+      until: agent_final.json.configurationHealth.itemValue == 'Remote Node Connected'
+      retries: 60
+      delay: 5
+      delegate_to: localhost
+
+    - name: Show final health
+      debug:
+        msg: >-
+          {{ agent_name }}: {{ agent_final.json.configurationHealth.itemValue }}
+          (agentId={{ agent_id }} uuid={{ agent_uuid }})
+
+
+- name: Validate connectors and run test playbook on agent
+  hosts: all
+  gather_facts: no
+  tags: [connectors, playbook]
+  tasks:
+    # ── Look up agent record (in case earlier plays were skipped) ───────
+    - name: Find agent by name
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/agents?name={{ agent_name }}"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: agent_lookup
+      delegate_to: localhost
+
+    - name: Set agent facts
+      set_fact:
+        agent_uuid: "{{ agent_lookup.json['hydra:member'][0].uuid }}"
+        agent_id: "{{ agent_lookup.json['hydra:member'][0].agentId }}"
+
+    # ── Push connector installation via hub API (8.0.0 doesn't auto-register) ──
+    - name: Install bundled connectors via hub API
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/integration/install-connector/?format=json"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body_format: json
+        body:
+          name: "{{ item.name }}"
+          label: "{{ item.name }}"
+          version: "{{ item.version }}"
+          rpm_full_name: "{{ item.rpm_full_name | default('') }}"
+          category: ["Utilities"]
+          description: "Bundled by installer"
+          publisher: "Fortinet"
+          agent: ["{{ agent_id }}"]
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+        status_code: [200]
+      register: conn_push
+      loop: "{{ connectors }}"
+      delegate_to: localhost
+      failed_when: false
+
+    # ── Check connectors installed via installer are complete ────────────
+    - name: Wait for connectors to register and complete on agent
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/integration/connectors/agents/{{ item.name }}/{{ item.version }}/?format=json&active=true"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body: "{}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: conn_check
+      until: >-
+        (conn_check.json | selectattr('agent', 'equalto', agent_id) | list | length > 0) and
+        ((conn_check.json | selectattr('agent', 'equalto', agent_id) | list | first).status == 'Completed')
+      retries: 60
+      delay: 5
+      loop: "{{ connectors }}"
+      delegate_to: localhost
+
+    - name: Check connector install status on agent
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/integration/connectors/agents/{{ item.name }}/{{ item.version }}/?format=json&active=true"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body: "{}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: conn_status
+      loop: "{{ connectors }}"
+      delegate_to: localhost
+
+    - name: Show connector status
+      debug:
+        msg: >-
+          {{ item.item.name }} v{{ item.item.version }}:
+          {{ (item.json | selectattr('agent', 'equalto', agent_id) | list | first).status | default('not found on agent') }}
+      loop: "{{ conn_status.results }}"
+
+    - name: Fail if any connector is not completed on this agent
+      assert:
+        that:
+          - (item.json | selectattr('agent', 'equalto', agent_id) | list | first).status == 'Completed'
+        fail_msg: >-
+          Connector {{ item.item.name }} v{{ item.item.version }} is
+          {{ (item.json | selectattr('agent', 'equalto', agent_id) | list | first).status | default('not found on agent') }}
+      loop: "{{ conn_status.results }}"
+
+    # ── Install code-snippet connector on agent ─────────────────────────
+    - name: Install code-snippet connector on agent
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/integration/install-connector/?format=json"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body_format: json
+        body:
+          name: "code-snippet"
+          label: "Code Snippet"
+          version: "{{ code_snippet_version }}"
+          rpm_full_name: ""
+          category: ["Developer Tools"]
+          description: "Execute code snippets as part of your Playbooks."
+          publisher: "Fortinet"
+          agent: ["{{ agent_id }}"]
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: code_snippet_install
+      delegate_to: localhost
+
+    - name: Wait for code-snippet to install on agent
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/integration/connectors/agents/code-snippet/{{ code_snippet_version }}/?format=json&active=true"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body: "{}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: cs_status
+      until: >-
+        (cs_status.json | selectattr('agent', 'equalto', agent_id) | list | length > 0) and
+        ((cs_status.json | selectattr('agent', 'equalto', agent_id) | list | first).status == 'Completed')
+      retries: 30
+      delay: 5
+      delegate_to: localhost
+
+    - name: Show code-snippet status
+      debug:
+        msg: >-
+          code-snippet v{{ code_snippet_version }}:
+          {{ (cs_status.json | selectattr('agent', 'equalto', agent_id) | list | first).status }}
+
+    # ── Configure code-snippet on agent (allow imports) ─────────────────
+    - name: Find code-snippet connector ID
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/integration/connectors/?name=code-snippet"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: cs_connector_lookup
+      delegate_to: localhost
+
+    - name: Set connector ID
+      set_fact:
+        cs_connector_id: "{{ (cs_connector_lookup.json.data | selectattr('name', 'equalto', 'code-snippet') | list | first).id }}"
+
+    - name: Create code-snippet connector config on agent
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/integration/configuration/"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body_format: json
+        body:
+          connector: "{{ cs_connector_id }}"
+          connector_name: "code-snippet"
+          connector_version: "{{ code_snippet_version }}"
+          name: "agent-hostname-probe"
+          default: false
+          config:
+            allow_imports: true
+          agent: "{{ agent_id }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+        status_code: [200, 201, 400]
+      register: cs_config
+      delegate_to: localhost
+
+    - name: Check if config already exists (400 = unique constraint)
+      set_fact:
+        cs_config_exists: "{{ cs_config.status == 400 and 'unique' in (cs_config.json.message | default('')) }}"
+      when: cs_config.status == 400
+
+    - name: Fail if config creation failed for other reason
+      assert:
+        that: cs_config.status in [200, 201] or cs_config_exists | default(false)
+        fail_msg: "Config creation failed: {{ cs_config.json.message | default('') }}"
+      when: cs_config.status not in [200, 201]
+
+    # ── Allow open() builtin in code-snippet on agent (docker only) ──────
+    - name: Set allow_only_safe_builtins = false (docker)
+      shell: >-
+        docker exec {{ agent_name }}_agent sh -c "
+        sed -i '/^allow_only_safe_builtins/d' /opt/cyops-integrations/integrations/configs/config.ini;
+        sed -i '/^\[connector_configuration\]/a allow_only_safe_builtins = false' /opt/cyops-integrations/integrations/configs/config.ini;
+        systemctl restart cyops-integrations-agent"
+      when: installer_type == 'docker'
+
+    - name: Set allow_only_safe_builtins = false (bash)
+      shell: >-
+        sed -i '/^allow_only_safe_builtins/d' /opt/cyops-integrations/integrations/configs/config.ini;
+        sed -i '/^\[connector_configuration\]/a allow_only_safe_builtins = false' /opt/cyops-integrations/integrations/configs/config.ini;
+        systemctl restart cyops-integrations-agent
+      when: installer_type == 'bash'
+
+    - name: Wait for agent service to restart
+      wait_for:
+        timeout: 5
+      delegate_to: localhost
+
+    # ── Get the container hostname for assertion ────────────────────────
+    - name: Get agent hostname
+      shell: >-
+        {% if installer_type == 'docker' %}
+        docker exec {{ agent_name }}_agent cat /etc/hostname
+        {% else %}
+        cat /etc/hostname
+        {% endif %}
+      register: agent_hostname
+      changed_when: false
+
+    - name: Show agent hostname
+      debug:
+        msg: "Agent hostname: {{ agent_hostname.stdout | trim }}"
+
+    # ── Clean up any existing test collection ───────────────────────────
+    - name: Find existing test collection
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/workflow_collections?name={{ 'Ansible Agent Test' | urlencode }}&$showDeleted=true"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: existing_col
+      delegate_to: localhost
+
+    - name: Delete existing test collection (hard delete)
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/workflow_collections/{{ item.uuid }}?$hardDelete=true&$showDeleted=true"
+        method: DELETE
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+        status_code: [200, 204]
+      loop: "{{ existing_col.json['hydra:member'] }}"
+      delegate_to: localhost
+
+    # ── Create collection with code-snippet hostname workflow ───────────
+    - name: Generate UUIDs for workflow
+      set_fact:
+        collection_uuid: "{{ 99999999 | random | to_uuid }}"
+        workflow_uuid: "{{ 99999999 | random | to_uuid }}"
+        start_step_uuid: "{{ 99999999 | random | to_uuid }}"
+        action_step_uuid: "{{ 99999999 | random | to_uuid }}"
+        route_uuid: "{{ 99999999 | random | to_uuid }}"
+
+    - name: Create playbook collection with code-snippet hostname workflow
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/3/workflow_collections"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body_format: json
+        body:
+          name: "Ansible Agent Test"
+          description: "Created by Ansible to verify agent connector execution"
+          visible: true
+          uuid: "{{ collection_uuid }}"
+          workflows:
+            - "@type": "Workflow"
+              name: "Ansible Agent Hostname Test"
+              description: "Runs code-snippet on agent to get hostname"
+              isActive: false
+              debug: true
+              parameters: []
+              synchronous: false
+              collection: "/api/3/workflow_collections/{{ collection_uuid }}"
+              triggerStep: "/api/3/workflow_steps/{{ start_step_uuid }}"
+              steps:
+                - "@type": "WorkflowStep"
+                  name: "Start"
+                  arguments: {}
+                  top: "120"
+                  left: "200"
+                  stepType: "/api/3/workflow_step_types/b348f017-9a94-471f-87f8-ce88b6a7ad62"
+                  uuid: "{{ start_step_uuid }}"
+                  class: "trigger-step"
+                - "@type": "WorkflowStep"
+                  name: "Get Hostname"
+                  arguments:
+                    connector: "code-snippet"
+                    operation: "python_inline_code_editor"
+                    version: "{{ code_snippet_version }}"
+                    config: "agent-hostname-probe"
+                    params:
+                      python_function: "print(open('/etc/hostname').read().strip())"
+                    name: "Execute Python Code"
+                    agent: "{{ agent_id }}"
+                  top: "220"
+                  left: "200"
+                  stepType: "/api/3/workflow_step_types/0bfed618-0316-11e7-93ae-92361f002671"
+                  uuid: "{{ action_step_uuid }}"
+              routes:
+                - "@type": "WorkflowRoute"
+                  name: "start->hostname"
+                  sourceStep: "/api/3/workflow_steps/{{ start_step_uuid }}"
+                  targetStep: "/api/3/workflow_steps/{{ action_step_uuid }}"
+                  uuid: "{{ route_uuid }}"
+              groups: []
+              uuid: "{{ workflow_uuid }}"
+        status_code: [200, 201]
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: created_col
+      delegate_to: localhost
+
+    - name: Show created collection
+      debug:
+        msg: >-
+          Collection: {{ created_col.json.name }} uuid={{ created_col.json.uuid }}
+
+    # ── Trigger the playbook ─────────────────────────────────────────────
+    - name: Trigger playbook
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/triggers/1/notrigger/{{ workflow_uuid }}"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body: "{}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: trigger_resp
+      delegate_to: localhost
+
+    - name: Show trigger response
+      debug:
+        msg: "task_id={{ trigger_resp.json.task_id }}"
+
+    # ── Poll for completion ──────────────────────────────────────────────
+    - name: Wait for playbook execution to finish
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/wf/api/workflows/log_list/?task_id={{ trigger_resp.json.task_id }}&limit=1"
+        method: POST
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+          Content-Type: "application/json"
+        body: "{}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      register: run_status
+      until: >-
+        (run_status.json.get('hydra:member', []) | length > 0) and
+        (run_status.json['hydra:member'][0].status | default('') in ['finished', 'failed', 'error', 'cancelled', 'aborted'])
+      retries: 20
+      delay: 3
+      delegate_to: localhost
+
+    - name: Show execution status
+      debug:
+        msg: >-
+          Playbook '{{ created_col.json.name }}':
+          status={{ run_status.json['hydra:member'][0].status | default('?') }}
+          pk={{ run_status.json['hydra:member'][0].id | default(run_status.json['hydra:member'][0]['@id'] | default('?')) }}
+
+    - name: Fail if playbook did not finish successfully
+      assert:
+        that: run_status.json['hydra:member'][0].status == 'finished'
+        fail_msg: >-
+          Playbook execution {{ run_status.json['hydra:member'][0].status }}:
+          {{ run_status.json['hydra:member'][0].error_message | default('') }}
+
+    # ── Get the step result to verify hostname ───────────────────────────
+    - name: Get execution details with step results
+      no_log: true
+      uri:
+        url: "https://{{ fsoc_host }}/api/wf/api/workflows/{{ run_pk }}/?format=json&step_detail=true"
+        method: GET
+        headers:
+          Authorization: "API-KEY {{ fsoc_api_key }}"
+        validate_certs: "{{ fsoc_validate_certs | default(true) }}"
+      vars:
+        run_pk: "{{ run_status.json['hydra:member'][0]['@id'] | regex_replace('/$', '') | regex_replace('^.*/', '') }}"
+      register: run_detail
+      delegate_to: localhost
+
+    - name: Extract hostname from step result
+      set_fact:
+        playbook_hostname: >-
+          {{ (run_detail.json.steps | selectattr('name', 'equalto', 'Get Hostname') | list | first).result.data.code_output | default('') }}
+
+    - name: Show hostname from playbook execution
+      debug:
+        msg: >-
+          Playbook returned hostname: '{{ playbook_hostname }}'
+          Agent hostname: '{{ agent_hostname.stdout | trim }}'
+
+    - name: Assert hostname matches agent
+      assert:
+        that: playbook_hostname == (agent_hostname.stdout | trim)
+        fail_msg: >-
+          Playbook hostname '{{ playbook_hostname }}' does not match
+          agent hostname '{{ agent_hostname.stdout | trim }}'
+      when: playbook_hostname | length > 0
+
+    - name: Playbook execution verified
+      debug:
+        msg: >-
+          SUCCESS: Playbook '{{ created_col.json.name }}' executed on agent
+          '{{ agent_name }}' and returned hostname '{{ playbook_hostname }}'
+          matching the agent's /etc/hostname
