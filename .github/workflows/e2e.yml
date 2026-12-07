@@ -22,6 +22,11 @@ on:
         description: "Connectors to add afterwards by re-running a fresh installer on the agent"
         type: string
         default: ""
+      add_method:
+        description: "How to add them: re-run a fresh installer, or run the installer's connector commands directly"
+        type: choice
+        options: [installer, direct]
+        default: installer
       inspect_connectors:
         description: "Print what the agent installed for those connectors"
         type: boolean
@@ -115,12 +120,28 @@ jobs:
         run: python3 tests/e2e/check_agent.py live "$AGENT_NAME"
 
       - name: Add connectors by re-running the installer
-        if: inputs.add_after != ''
+        if: inputs.add_after != '' && inputs.add_method != 'direct'
         run: |
           python3 tests/e2e/check_agent.py installer "$AGENT_NAME" "$ADD_AFTER" "$RUNNER_TEMP/again.bin"
           docker cp "$RUNNER_TEMP/again.bin" e2e-target:/root/again.bin
           rm -f "$RUNNER_TEMP/again.bin"
           docker exec e2e-target sh -c 'chmod 600 /root/again.bin; bash /root/again.bin > /root/again.log 2>&1; echo "installer exit $?"; rm -f /root/again.bin; tail -n 5 /root/again.log | grep -viE "key|password"'
+          python3 tests/e2e/check_agent.py live "$AGENT_NAME"
+
+      - name: Add connectors with the installer's own commands
+        if: inputs.add_after != '' && inputs.add_method == 'direct'
+        run: |
+          python3 tests/e2e/check_agent.py list "$AGENT_NAME" "$ADD_AFTER" "$RUNNER_TEMP/add.json"
+          docker cp "$RUNNER_TEMP/add.json" e2e-target:/tmp/add.json
+          docker exec e2e-target sh -c '
+            chown fortisoar /tmp/add.json
+            cd /opt/cyops-integrations &&
+            sudo -u fortisoar /opt/cyops-integrations/.env/bin/python integrations/manage.py install_connector --connectors_path /tmp/add.json 2>&1 | tail -n 15
+            echo "manage.py exit ${PIPESTATUS:-?}"
+            for n in $(python3 -c "import json;print(\" \".join(c[\"name\"]+\"_\"+c[\"version\"].replace(\".\",\"_\") for c in json.load(open(\"/tmp/add.json\"))))"); do
+              r=/opt/cyops/configs/integrations/connectors/$n/requirements.txt
+              [ -f "$r" ] && sudo -u fortisoar /opt/cyops-integrations/.env/bin/pip install -q -r "$r" && echo "pip ok for $n"
+            done'
           python3 tests/e2e/check_agent.py live "$AGENT_NAME"
 
       - name: Inspect installed connectors

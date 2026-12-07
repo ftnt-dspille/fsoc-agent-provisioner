@@ -40,6 +40,15 @@ def main() -> int:
             for r in rows:
                 print(f"FortiSOC record: {r.get('name')} {r.get('version')} status={r.get('status')}")
         return 0
+    if action == "list":
+        # The connectors.json entries for extra connectors, resolved to the
+        # versions installed on the main box (no secrets in this file).
+        extra, out = sys.argv[3], sys.argv[4]
+        wanted = pa.normalize_connectors(fsr, [{"name": n} for n in extra.split(",") if n])
+        with open(out, "w") as f:
+            f.write(__import__("json").dumps(wanted))
+        print("connectors.json:", ", ".join(f"{c['name']}:{c['version']}" for c in wanted))
+        return 0
     if action == "installer":
         # A fresh installer for the existing agent with extra connectors added,
         # written 0600 (it holds the agent's private key; never upload it).
