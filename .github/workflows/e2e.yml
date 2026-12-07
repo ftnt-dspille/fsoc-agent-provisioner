@@ -132,13 +132,14 @@ jobs:
         if: inputs.add_after != '' && inputs.add_method == 'direct'
         run: |
           python3 tests/e2e/check_agent.py list "$AGENT_NAME" "$ADD_AFTER" "$RUNNER_TEMP/add.json"
-          docker cp "$RUNNER_TEMP/add.json" e2e-target:/tmp/add.json
+          # Piped, not docker cp: /tmp in the target is a tmpfs that docker cp can't see into.
+          docker exec -i e2e-target sh -c 'cat > /var/tmp/add.json' < "$RUNNER_TEMP/add.json"
           docker exec e2e-target sh -c '
-            chown fortisoar /tmp/add.json
+            chown fortisoar /var/tmp/add.json
             cd /opt/cyops-integrations &&
-            sudo -u fortisoar /opt/cyops-integrations/.env/bin/python integrations/manage.py install_connector --connectors_path /tmp/add.json 2>&1 | tail -n 15
+            sudo -u fortisoar /opt/cyops-integrations/.env/bin/python integrations/manage.py install_connector --connectors_path /var/tmp/add.json 2>&1 | tail -n 15
             echo "manage.py exit ${PIPESTATUS:-?}"
-            for n in $(python3 -c "import json;print(\" \".join(c[\"name\"]+\"_\"+c[\"version\"].replace(\".\",\"_\") for c in json.load(open(\"/tmp/add.json\"))))"); do
+            for n in $(python3 -c "import json;print(\" \".join(c[\"name\"]+\"_\"+c[\"version\"].replace(\".\",\"_\") for c in json.load(open(\"/var/tmp/add.json\"))))"); do
               r=/opt/cyops/configs/integrations/connectors/$n/requirements.txt
               [ -f "$r" ] && sudo -u fortisoar /opt/cyops-integrations/.env/bin/pip install -q -r "$r" && echo "pip ok for $n"
             done'
