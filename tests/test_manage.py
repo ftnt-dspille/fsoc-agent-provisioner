@@ -68,6 +68,8 @@ class FakeHub:
                 wanted = path.split("name=")[1].split("&")[0]
                 catalog = [c for c in catalog if c["name"] == wanted]
             return {"data": catalog}
+        if method == "POST" and path.startswith("/api/query/solutionpacks"):
+            return {"hydra:member": list(getattr(self, "hub_rows", []))}
         if method == "POST" and path.startswith("/api/integration/install-connector/"):
             self.install_body = body
             return {}
@@ -224,3 +226,23 @@ def test_fortisoc_errors_are_generic(authed, monkeypatch):
     r = authed.get("/api/manage/agents")
     assert r.status_code == 502
     assert "internal details" not in r.text
+
+
+def test_content_hub_version_counts(monkeypatch):
+    """A connector Content Hub offers is installable even if the main box
+    hasn't got it, and its newer version wins."""
+    calls = []
+
+    def fake_req(self, method, path, body=None, expect=(200,), timeout=30):
+        calls.append(path)
+        if path.startswith("/api/integration/connectors/"):
+            return {"data": [{"name": "fortigate-firewall", "version": "5.4.0"}]}
+        if path.startswith("/api/query/solutionpacks"):
+            return {"hydra:member": [{"name": "fortigate-firewall", "version": "5.4.0",
+                                      "latestAvailableVersion": "5.5.0"},
+                                     {"name": "fortigate-firewall-other", "version": "9.9.9"}]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(pa.FSRClient, "_req", fake_req)
+    fsr = pa.FSRClient("fsoc.example.com", api_key="k")
+    assert pa._catalog_versions(fsr, "fortigate-firewall") == ["5.5.0", "5.4.0"]
