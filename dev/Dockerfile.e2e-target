@@ -1,0 +1,19 @@
+# DEV/CI ONLY -- a throwaway "agent VM" for the end-to-end test: Rocky 9 with
+# systemd and sshd. Needs --privileged and host cgroups; CI runners only.
+FROM --platform=linux/amd64 rockylinux/rockylinux:9
+
+ENV container=docker
+RUN dnf -y install systemd procps-ng iproute hostname tar gzip which sudo \
+    openssh-server openssh-clients ca-certificates && \
+    dnf clean all && \
+    (cd /lib/systemd/system/sysinit.target.wants/; for i in *; do [ "$i" = systemd-tmpfiles-setup.service ] || rm -f "$i"; done) && \
+    rm -f /lib/systemd/system/local-fs.target.wants/* \
+          /lib/systemd/system/sockets.target.wants/*udev* \
+          /lib/systemd/system/sockets.target.wants/*initctl* \
+          /lib/systemd/system/anaconda.target.wants/* && \
+    systemctl enable sshd && \
+    printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/10-e2e.conf
+
+VOLUME [ "/sys/fs/cgroup" ]
+EXPOSE 22
+CMD ["/usr/sbin/init"]

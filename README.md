@@ -176,3 +176,19 @@ dev/                     privileged test infrastructure (not part of the product
   and a network you control.
 - One provisioning run at a time.
 - The Ansible playbook is an example. It has not been re-validated against every release.
+
+## End-to-end test (CI)
+
+`.github/workflows/e2e.yml` provisions a real agent on a throwaway Rocky 9
+container (systemd + sshd, `dev/Dockerfile.e2e-target`) through `--remote`,
+checks that the agent answers a FortiSOC heartbeat, then tears it down and
+confirms the agent record is gone. It runs by hand (**Actions → e2e → Run
+workflow**) or weekly, never on pull requests.
+
+It needs two secrets in the repository's `e2e` environment, for a FortiSOC or
+FortiSOAR you may create and delete agents on:
+
+```
+gh secret set FSOC_HOST    --env e2e   # e.g. fsoc.example.com
+gh secret set FSOC_API_KEY --env e2e
+```

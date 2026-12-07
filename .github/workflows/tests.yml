@@ -1,0 +1,24 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r web/requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -q
+      - name: The CLI still runs on the standard library alone
+        run: python3 -I provision_agent.py --help > /dev/null
+      - name: The web image builds
+        run: docker build -t fsoc-agent-provisioner .
