@@ -1403,44 +1403,16 @@ def normalize_connectors(fsr: "FSRClient", connectors: list) -> list:
 
 
 def list_catalog_connectors(fsr: "FSRClient") -> list[dict]:
-    """Connectors an agent can be given: those installed on the main box
-    (/api/integration/connectors/, which lists installed ones only) plus every
-    connector Content Hub offers. ``version`` is the newest real version;
-    ``installed`` says whether the main box has the connector."""
+    """Connectors installed on the FSoC master -- the only ones the agent
+    installer can bundle. The default page size is 30; page_size lifts it."""
     resp = fsr._req("GET", "/api/integration/connectors/?format=json&page_size=1000",
                     expect=(200,))
     rows = resp.get("data", []) if isinstance(resp, dict) else []
-    merged: dict[str, dict] = {}
-    for r in rows:
-        if r.get("name"):
-            merged[r["name"]] = {"name": r["name"], "versions": [r.get("version")],
-                                 "label": r.get("label") or r["name"],
-                                 "system": bool(r.get("system")), "installed": True}
-    for r in _content_hub_connectors(fsr):
-        e = merged.setdefault(r["name"], {"name": r["name"], "versions": [],
-                                          "label": r.get("label") or r["name"],
-                                          "system": False, "installed": False})
-        e["versions"] += [r.get("version"), r.get("latestAvailableVersion")]
-    out = []
-    for e in merged.values():
-        versions = newest_first(e.pop("versions"))
-        if versions:
-            out.append({**e, "version": versions[0]})
-    return sorted(out, key=lambda c: c["label"].lower())
-
-
-def _content_hub_connectors(fsr: "FSRClient", limit: int = 2000) -> list[dict]:
-    query = {"limit": limit, "logic": "AND",
-             "filters": [{"field": "type", "operator": "in", "value": ["connector"]}],
-             "__selectFields": ["name", "label", "version", "latestAvailableVersion"]}
-    try:
-        resp = fsr._req("POST", f"/api/query/solutionpacks?$limit={limit}&$page=1", body=query,
-                        expect=(200,), timeout=120)
-    except FSRError as e:
-        log.warning("Content Hub listing failed (%s); using installed connectors only", e)
-        return []
-    rows = resp.get("hydra:member", []) if isinstance(resp, dict) else []
-    return [r for r in rows if r.get("name")]
+    return sorted(
+        ({"name": r["name"], "version": r.get("version") or "",
+          "label": r.get("label") or r["name"], "system": bool(r.get("system"))}
+         for r in rows if r.get("name")),
+        key=lambda c: c["label"].lower())
 
 
 def validate_connectors(explicit: str, catalog: list[dict]) -> str:
@@ -1460,7 +1432,7 @@ def validate_connectors(explicit: str, catalog: list[dict]) -> str:
         if name in REQUIRED_CONNECTORS and name not in versions:
             out.append(f"{name}:{version}" if version else name)
         elif name not in versions:
-            bad.append(f"{name!r} is not a connector this FortiSOC offers")
+            bad.append(f"{name!r} is not installed on the FortiSOC")
         elif version and version not in (versions[name], DEFAULT_CONNECTOR_VERSION):
             bad.append(f"{name!r} version {version} not available "
                        f"(FortiSOC has {versions[name]})")
