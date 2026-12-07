@@ -60,6 +60,9 @@ jobs:
           echo "AGENT_SSH_PASS=$AGENT_SSH_PASS" >> "$GITHUB_ENV"
           for i in $(seq 30); do docker exec e2e-target systemctl is-active sshd && break; sleep 2; done
           printf 'root:%s\n' "$AGENT_SSH_PASS" | docker exec -i e2e-target chpasswd
+          # systemd creates /run/nologin at boot; systemd-user-sessions, which
+          # removes it, isn't started in this trimmed image. PAM refuses logins while it exists.
+          docker exec e2e-target rm -f /run/nologin
           # Pin the target's host key; the provisioner refuses unknown keys.
           ssh-keyscan -p 2222 127.0.0.1 > "$RUNNER_TEMP/known_hosts"
           test -s "$RUNNER_TEMP/known_hosts"
@@ -75,6 +78,10 @@ jobs:
                     allow_agent=False, look_for_keys=False, timeout=20)
           print(c.exec_command("hostname; cat /etc/rocky-release")[1].read().decode())
           PY
+
+      - name: sshd log (on failure)
+        if: failure()
+        run: docker exec e2e-target journalctl -u sshd --no-pager -n 40 || true
 
       - name: Provision the agent
         run: |
