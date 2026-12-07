@@ -70,6 +70,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -1327,13 +1328,35 @@ def resolve_connectors(vm: AgentVM, explicit: Optional[str]) -> list:
 
 
 def _catalog_versions(fsr: "FSRClient", name: str) -> list[str]:
-    """Versions of ``name`` in the FSoC catalog, newest first ([] if absent).
-    FortiSOC hides system connectors such as cyops_utilities here; on-prem
-    FortiSOAR lists them."""
-    resp = fsr._req("GET", f"/api/integration/connectors/?name={name}&format=json",
+    """Installable versions of ``name``, newest first ([] if absent).
+
+    Two sources: /api/integration/connectors/ lists only what is installed on
+    the main box (FortiSOC also hides system connectors such as cyops_utilities
+    there), and Content Hub lists everything the box can install."""
+    resp = fsr._req("GET", f"/api/integration/connectors/?name={urllib.parse.quote(name)}&format=json",
                     expect=(200,))
     rows = resp.get("data", []) if isinstance(resp, dict) else []
-    return newest_first(r.get("version") for r in rows)
+    versions = [r.get("version") for r in rows]
+    versions += content_hub_versions(fsr, name)
+    return newest_first(versions)
+
+
+def content_hub_versions(fsr: "FSRClient", name: str) -> list[str]:
+    """Versions Content Hub offers for connector ``name`` ([] if none, or if
+    the query fails: the installed list above still answers)."""
+    query = {"limit": 5, "logic": "AND",
+             "filters": [{"field": "type", "operator": "in", "value": ["connector"]},
+                         {"field": "name", "operator": "eq", "value": name}],
+             "__selectFields": ["name", "version", "latestAvailableVersion"]}
+    try:
+        resp = fsr._req("POST", "/api/query/solutionpacks?$limit=5&$page=1", body=query,
+                        expect=(200,))
+    except FSRError as e:
+        log.debug("Content Hub lookup for %s failed: %s", name, e)
+        return []
+    rows = resp.get("hydra:member", []) if isinstance(resp, dict) else []
+    return [v for r in rows if r.get("name") == name
+            for v in (r.get("version"), r.get("latestAvailableVersion")) if v]
 
 
 def newest_first(versions) -> list[str]:
