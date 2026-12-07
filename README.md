@@ -106,7 +106,10 @@ Provisioner (CLI): `--fsoc-host`, `--fsoc-api-key` / `FSOC_API_KEY` /
 `--agent-ssh-pass` / `AGENT_SSH_PASS` / `--agent-ssh-pass-file`,
 `--agent-sudo-pass` / `AGENT_SUDO_PASS` / `--agent-sudo-pass-file`,
 `--ssh-known-hosts`, `--ssh-accept-new`, `--agent-name`, `--connectors`,
-`--installer-type docker|bash`, `--force`, `--action provision|status|teardown|clean-slate|uninstall`.
+`--installer-type docker|bash`, `--force`, `--action provision|status|teardown|clean-slate|uninstall|add-connectors`.
+
+To add connectors to an agent that is already running, use `--action add-connectors
+--connectors whois-rdap,code-snippet` with the same agent host options.
 Secret flags still work but print a warning, because a command-line value is
 visible in `ps` and in shell history.
 
@@ -119,8 +122,14 @@ After an agent is provisioned (or once `FSOC_HOST`/`FSOC_API_KEY` are set), the
 - **Check now** asks an agent to answer a heartbeat. "Last answered" is the time
   of the agent's most recent reply. Health alone is not liveness.
 - **List connectors** installed on an agent, with their configurations.
-- **Install a connector** on the agent. The newest numeric catalog version is
-  chosen. Uninstall is not offered: it does not work reliably when the agent is offline.
+- **Install a connector** on the agent. Only connectors installed on FortiSOC
+  itself are offered, at that version: an agent gets its packages from there.
+  The install runs the agent installer's own connector steps on the agent host
+  (`manage.py install_connector`, then the connector's pip requirements), over
+  SSH in remote mode, so it asks for the agent's SSH login. No new installer is
+  downloaded and the agent keeps running. FortiSOC's own push to an agent is not
+  used: it stays "in-progress". Uninstall is not offered: it does not work
+  reliably when the agent is offline.
 - **Create or edit a configuration** for an agent-bound connector. The form is
   built from the connector's schema. A blank secret keeps the stored value.
   Secret fields are never sent back to the browser. A configuration that belongs

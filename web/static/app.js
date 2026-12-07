@@ -118,6 +118,8 @@ async function loadConfigAndStatus() {
   const cfgR = await api("/api/config");
   const cfg = cfgR.ok ? cfgR.data : {};
   provisionMode = cfg.mode || "remote";
+  $("installSsh").hidden = provisionMode !== "remote";
+  if (cfg.agent_host) $("inst_agent_host").value = cfg.agent_host;
   $("vmGrid").hidden = provisionMode !== "remote";
   $("vmTitle").hidden = provisionMode !== "remote";
   if (provisionMode === "remote") {
@@ -483,10 +485,24 @@ $("installBtn").addEventListener("click", async () => {
   const name = $("catalogSelect").value;
   if (!name || !currentAgent) return;
   $("installBtn").disabled = true;
-  const r = await api("/api/manage/agents/" + encodeURIComponent(currentAgent.uuid) + "/connectors/install", { method: "POST", body: { name } });
+  const body = { name };
+  if (provisionMode === "remote") {
+    body.agent_host = $("inst_agent_host").value.trim();
+    body.ssh_user = $("inst_ssh_user").value.trim() || "root";
+    body.ssh_port = parseInt($("inst_ssh_port").value, 10) || 22;
+    body.ssh_password = $("inst_ssh_password").value;
+    body.sudo_password = $("inst_sudo_password").value;
+    if (!body.agent_host || !body.ssh_password) {
+      $("installBtn").disabled = false;
+      setNotice("jobNotice", "err", "Enter the agent host and SSH password first.");
+      return;
+    }
+  }
+  const r = await api("/api/manage/agents/" + encodeURIComponent(currentAgent.uuid) + "/connectors/install", { method: "POST", body });
+  $("inst_ssh_password").value = ""; $("inst_sudo_password").value = "";
   $("installBtn").disabled = false;
   if (!r.ok) { setNotice("jobNotice", "err", detailText(r.data, "Install could not start.")); return; }
-  setNotice("jobNotice", "", "Installing " + name + " on the agent. This can take a minute...");
+  setNotice("jobNotice", "", "Installing " + name + " on the agent over SSH. This takes a minute or two...");
   pollJob(r.data.job_id, "jobNotice", () => loadConnectors());
 });
 

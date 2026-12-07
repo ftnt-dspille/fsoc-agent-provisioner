@@ -70,6 +70,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -3684,6 +3685,142 @@ def clean_slate(args) -> int:
     return 0
 
 
+
+# ---------------------------------------------------------------------------
+# add-connectors: install more connectors on an agent that is already running
+# ---------------------------------------------------------------------------
+AGENT_INTEGRATIONS_DIR = "/opt/cyops-integrations"
+AGENT_CONNECTORS_DIR = "/opt/cyops/configs/integrations/connectors"
+
+
+def connector_folder(name: str, version: str) -> str:
+    """The folder the agent unpacks a connector into: name_1_2_3."""
+    return f"{name}_{version.replace('.', '_')}"
+
+
+def add_connectors_commands(list_path: str, connectors: list) -> list[str]:
+    """The installer's own connector steps, for a running agent.
+
+    The installer writes connectors.json, runs ``manage.py install_connector``
+    (which fetches each package from the main box and reports to FortiSOC),
+    then pip-installs each connector's requirements. Running only these steps
+    adds connectors without a new installer: no private key leaves FortiSOC
+    and the agent services keep running."""
+    py = f"{AGENT_INTEGRATIONS_DIR}/.env/bin/python"
+    cmds = [f"chown fortisoar {_sh_quote(list_path)}",
+            f"cd {AGENT_INTEGRATIONS_DIR} && sudo -u fortisoar {py} integrations/manage.py "
+            f"install_connector --connectors_path {_sh_quote(list_path)}"]
+    for c in connectors:
+        req = f"{AGENT_CONNECTORS_DIR}/{connector_folder(c['name'], c['version'])}/requirements.txt"
+        cmds.append(f"if [ -s {_sh_quote(req)} ]; then sudo -u fortisoar {py} -m pip install -q "
+                    f"-r {_sh_quote(req)}; fi")
+    return cmds
+
+
+def _wait_agent_connector(fsr: "FSRClient", agent_id: str, name: str, version: str,
+                          timeout_s: int = 300) -> str:
+    path = (f"/api/integration/connectors/agents/{urllib.parse.quote(name)}/"
+            f"{urllib.parse.quote(version)}/?format=json&active=true")
+    deadline = time.time() + timeout_s
+    state = "pending"
+    while time.time() < deadline:
+        try:
+            rows = fsr._req("POST", path, body={}, expect=(200,))
+        except FSRError:
+            rows = []
+        if isinstance(rows, dict):
+            rows = rows.get("data") or rows.get("hydra:member") or []
+        state, _ = _agent_install_state(rows, agent_id)
+        if state != "pending":
+            return state
+        time.sleep(3)
+    return state
+
+
+def agent_answers(fsr: "FSRClient", agent_uuid: str, timeout_s: int = 60) -> bool:
+    """Real liveness: ask for a heartbeat, then look for a fresh healthCheckLastSync.
+    The Online badge alone is stale."""
+    rec = fsr.get_agent(agent_uuid) or {}
+    before = rec.get("healthCheckLastSync")
+    try:
+        fsr._req("GET", f"/api/integration/agent-heartbeat/{urllib.parse.quote(str(rec.get('agentId')))}/",
+                 expect=(200, 201, 202, 204))
+    except FSRError as e:
+        log.info("heartbeat request failed: %s", e)
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        time.sleep(3)
+        now = (fsr.get_agent(agent_uuid) or {}).get("healthCheckLastSync")
+        if now and now != before:
+            return True
+    return False
+
+
+def add_connectors(args) -> int:
+    if not args.connectors:
+        raise ConfigError("--action add-connectors needs --connectors")
+    fsr = FSRClient(args.fsoc_host, args.fsoc_user, args.fsoc_pass,
+                    api_key=args.fsoc_api_key, ready_timeout_s=args.ready_timeout)
+    fsr.authenticate()
+    names = validate_connectors(args.connectors, list_catalog_connectors(fsr))
+    wanted = []
+    for item in names.split(","):
+        n, _, v = item.strip().partition(":")
+        if n:
+            wanted.append({"name": n, "version": v})
+    connectors = [c for c in normalize_connectors(fsr, wanted) if c["name"] != BRIDGE_CONNECTOR]
+    if not connectors:
+        raise ConfigError("none of those connectors is installed on the main box, so the "
+                          "agent can't get them; install them on FortiSOC first")
+    require_concrete_versions(connectors, "add-connectors")
+
+    with _make_vm(args) as vm:
+        state = inspect_agent_vm(vm, args.agent_name or "")
+        if not state.installed or not state.agentId:
+            raise AgentVMError("no provisioned agent on this host; run --action provision first")
+        record = next((a for a in fsr.list_agents() if a.get("agentId") == state.agentId), None)
+        if record is None:
+            raise ConfigError(f"this host's agent ({state.agentId}) has no FortiSOC record")
+        log.step("Adding %s to agent %s", ", ".join(f"{c['name']} {c['version']}" for c in connectors),
+                 record.get("name"))
+        if args.dry_run:
+            log.step("dry run: not changing the agent")
+            return 0
+        stage = _stage_dir(vm)
+        try:
+            list_path = f"{stage}/connectors.json"
+            vm.upload(json.dumps(connectors).encode(), list_path, mode=0o644, sudo=True)
+            # stage is 0700 root: the fortisoar user needs to read the list.
+            vm.run(f"chmod 711 {_sh_quote(stage)}", sudo=True, timeout=15)
+            dc = _sh_quote(state.docker_container or "")
+            if state.is_docker:
+                # Same steps inside the agent container, with the list copied in.
+                vm.run(f"docker exec {dc} mkdir -p {_sh_quote(stage)} && "
+                       f"docker cp {_sh_quote(list_path)} {dc}:{_sh_quote(list_path)}",
+                       sudo=True, timeout=60)
+            try:
+                for cmd in add_connectors_commands(list_path, connectors):
+                    if state.is_docker:
+                        cmd = f"docker exec {dc} bash -c {_sh_quote(cmd)}"
+                    vm.run(cmd, sudo=True, timeout=900)
+            finally:
+                if state.is_docker:
+                    vm.run(f"docker exec {dc} rm -rf {_sh_quote(stage)}", sudo=True,
+                           check=False, timeout=30)
+        finally:
+            _drop_stage(vm, stage)
+
+    failed = []
+    for c in connectors:
+        verdict = _wait_agent_connector(fsr, state.agentId, c["name"], c["version"])
+        log.step("  %s %s: %s", c["name"], c["version"], verdict)
+        if verdict != "completed":
+            failed.append(c["name"])
+    alive = agent_answers(fsr, record["uuid"])
+    log.step("Agent answers a heartbeat: %s", "yes" if alive else "NO")
+    return 0 if not failed and alive else 4
+
+
 def status(args) -> int:
     fsr = FSRClient(args.fsoc_host, args.fsoc_user, args.fsoc_pass,
                     api_key=args.fsoc_api_key,
@@ -3799,13 +3936,15 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
             "  uninstall    Full wipe -- RPMs, /opt/cyops*, /var/log/cyops, PG role.\n"
             "               Use to re-test the from-scratch install path.\n"
             "  status       Print VM + FSoC state. No changes.\n"
+            "  add-connectors  Install --connectors on the agent already on this host\n"
+            "               (they must be installed on the main box). No new installer.\n"
         ),
     )
 
     # ---- Action ----
     g_action = p.add_argument_group("Action")
     g_action.add_argument("--action",
-                          choices=("provision", "teardown", "clean-slate", "uninstall", "status"),
+                          choices=("provision", "teardown", "clean-slate", "uninstall", "status", "add-connectors"),
                           default="provision",
                           help="What to do. See 'Actions' below. Default: provision")
 
@@ -4053,6 +4192,8 @@ def main(argv: Optional[list] = None) -> int:
             return uninstall(args)
         elif args.action == "status":
             return status(args)
+        elif args.action == "add-connectors":
+            return add_connectors(args)
     except ConfigError as e:
         log.error("CONFIG ERROR: %s", e)
         return 1

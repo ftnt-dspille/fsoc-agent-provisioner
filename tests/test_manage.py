@@ -182,20 +182,50 @@ def test_required_field_is_enforced(authed, hub):
     assert r.status_code == 400 and "password" in r.json()["detail"]
 
 
-def test_install_picks_newest_numeric_version(authed, hub):
+SSH = {"agent_host": "agent.example.com", "ssh_password": "ssh-" + SECRET}
+
+
+@pytest.fixture
+def ran(monkeypatch):
+    import subprocess
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append({"argv": argv, "env": kw["env"]})
+        return subprocess.CompletedProcess(argv, 0, stdout=f"whois-rdap 1.0.2: completed {SSH['ssh_password']}\n",
+                                           stderr="")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def test_install_runs_add_connectors_over_ssh(authed, hub, ran):
     r = authed.post(f"/api/manage/agents/{AGENT_UUID}/connectors/install", headers=CSRF,
-                    json={"name": "fortigate-firewall"})
+                    json={"name": "whois-rdap", **SSH})
     assert r.status_code == 200
     job = _wait_job(authed, r.json()["job_id"])
     assert job["state"] == "completed", job
-    assert hub.install_body["version"] == "1.0.1"          # never "latest"
-    assert hub.install_body["agent"] == [AGENT_ID]
+    argv, env = ran[0]["argv"], ran[0]["env"]
+    i = argv.index("--action")
+    assert argv[i + 1] == "add-connectors"
+    assert argv[argv.index("--connectors") + 1] == "whois-rdap"
+    assert argv[argv.index("--agent-name") + 1] == "student-agent"
+    assert argv[argv.index("--agent-host") + 1] == "agent.example.com"
+    assert env["AGENT_SSH_PASS"] == SSH["ssh_password"]
+    assert not any(SSH["ssh_password"] in a for a in argv)       # secrets never in argv
+    assert SSH["ssh_password"] not in job["message"]              # nor in the job message
+    assert hub.install_body is None                              # no FortiSOC push to the agent
+
+
+def test_install_needs_ssh_details_in_remote_mode(authed, hub, ran):
+    r = authed.post(f"/api/manage/agents/{AGENT_UUID}/connectors/install", headers=CSRF,
+                    json={"name": "whois-rdap"})
+    assert r.status_code == 422 and not ran
 
 
 @pytest.mark.parametrize("name", ["../etc", "a b", "x" * 200])
 def test_install_rejects_bad_names(authed, hub, name):
     r = authed.post(f"/api/manage/agents/{AGENT_UUID}/connectors/install", headers=CSRF,
-                    json={"name": name})
+                    json={"name": name, **SSH})
     assert r.status_code in (400, 404, 422)
 
 

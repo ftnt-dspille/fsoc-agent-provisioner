@@ -479,6 +479,12 @@ class ConfigBody(BaseModel):
 
 class InstallBody(BaseModel):
     name: str = Field(default="", max_length=128)
+    # Remote mode: how to reach the agent host. Never stored, never logged.
+    agent_host: str = Field(default="", max_length=253)
+    ssh_user: str = Field(default="root", max_length=32)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    ssh_password: str = Field(default="", max_length=1024)
+    sudo_password: str = Field(default="", max_length=1024)
 
 
 # ---------------------------------------------------------------------------
@@ -545,34 +551,54 @@ def _agent_summary(a: dict, provisioned_name: str, now: float) -> dict:
             "provisioned_here": bool(provisioned_name) and a.get("name") == provisioned_name}
 
 
-def _install_job(fsr: "pa.FSRClient", agent_id: str, name: str) -> dict:
-    """Install the newest real version of ``name`` on the agent and wait for it."""
-    versions = pa._catalog_versions(fsr, name)
-    if not versions:
-        raise pa.ConfigError(f"{name} has no installable version in the FortiSOC catalog")
-    version = versions[0]
-    pa.require_concrete_versions([{"name": name, "version": version}], "manage install")
-    fsr._req("POST", "/api/integration/install-connector/?format=json", body={
-        "name": name, "label": name, "version": version, "rpm_full_name": "",
-        "publisher": "Fortinet", "description": name, "agent": [agent_id],
-    }, expect=(200, 201, 202, 204))
-    status_path = f"/api/integration/connectors/agents/{quote(name)}/{quote(version)}/?format=json&active=true"
-    deadline = time.time() + JOB_TIMEOUT_S
-    while time.time() < deadline:
-        try:
-            rows = fsr._req("POST", status_path, body={}, expect=(200,))
-        except pa.FSRError:
-            time.sleep(3)
-            continue
-        if isinstance(rows, dict):
-            rows = rows.get("data") or rows.get("hydra:member") or []
-        state, _ = pa._agent_install_state(rows, agent_id)
-        if state == "completed":
-            return {"ok": True, "message": f"{name} {version} is installed on the agent."}
-        if state == "failed":
-            return {"ok": False, "message": f"{name} {version} failed to install on the agent."}
-        time.sleep(3)
-    return {"ok": False, "message": f"Timed out waiting for {name} {version} on the agent."}
+def build_add_connectors_command(settings: Settings, host: str, api_key: str, agent_name: str,
+                                 name: str, req: "InstallBody") -> tuple[list[str], dict, tuple]:
+    """(argv, env, secrets) for ``provision_agent.py --action add-connectors``.
+
+    It runs the agent installer's own connector steps on the agent host, the
+    method proven to work on a live agent. FortiSOC's own push to an agent
+    stalls at in-progress, so it is not used. Secrets go in ``env`` only."""
+    argv = [sys.executable, str(settings.provision_script), "--action", "add-connectors",
+            "--fsoc-host", host, "--agent-name", agent_name, "--connectors", name,
+            "--log-file", str(settings.log_dir / f"add-connectors-{uuid.uuid4().hex[:12]}.log")]
+    if settings.insecure:
+        argv.append("--insecure")
+    if settings.ca_bundle:
+        argv += ["--fsoc-ca-file", settings.ca_bundle]
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+           "HOME": os.environ.get("HOME", "/tmp"), "LANG": "C.UTF-8",
+           "PYTHONUNBUFFERED": "1", "FSOC_BLOCK_LOCAL_PEERS": "1", "FSOC_API_KEY": api_key}
+    if settings.insecure:
+        env["FSOC_INSECURE"] = "1"
+    secrets = [api_key]
+    if settings.mode == "remote":
+        argv += ["--remote", "--agent-host", req.agent_host,
+                 "--agent-ssh-user", req.ssh_user, "--agent-ssh-port", str(req.ssh_port)]
+        if settings.ssh_known_hosts:
+            argv += ["--ssh-known-hosts", settings.ssh_known_hosts]
+        env["AGENT_SSH_PASS"] = req.ssh_password
+        secrets.append(req.ssh_password)
+        if req.sudo_password:
+            env["AGENT_SUDO_PASS"] = req.sudo_password
+            secrets.append(req.sudo_password)
+    return argv, env, tuple(x for x in secrets if x)
+
+
+def _install_job(ctx: Ctx, argv: list, env: dict, secrets: tuple, name: str) -> dict:
+    """Run the add-connectors action and report its outcome."""
+    import subprocess
+    try:
+        proc = subprocess.run(argv, cwd=str(ctx.settings.data_dir), env=env, capture_output=True,
+                              text=True, timeout=JOB_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "message": f"Timed out adding {name} to the agent."}
+    lines = [manage.redact_values(l, list(secrets)).strip()
+             for l in (proc.stdout + "\n" + proc.stderr).splitlines()]
+    lines = [l for l in lines if l]
+    tail = " ".join(lines[-3:])[:400]
+    if proc.returncode == 0:
+        return {"ok": True, "message": f"{name} is installed on the agent and the agent answers. {tail}"}
+    return {"ok": False, "message": f"Adding {name} failed (exit {proc.returncode}). {tail}"}
 
 
 def _healthcheck_job(fsr: "pa.FSRClient", name: str, version: str, config_id: str,
@@ -922,9 +948,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fsr = _hub(c)
         _check_uuid(agent_uuid, "agent id")
         _check_name(body.name)
+        if c.settings.mode == "remote":
+            if not _valid_agent_host(body.agent_host.strip()):
+                raise HTTPException(422, "Enter the agent host: connectors are installed over SSH.")
+            if not body.ssh_password:
+                raise HTTPException(422, "Enter the SSH password for the agent host.")
+            body.agent_host = body.agent_host.strip()
         rec = await _call(_agent_record, fsr, agent_uuid)
+        host, key, _ = effective_hub(c.settings)
+        argv, env, secrets = build_add_connectors_command(
+            c.settings, host, key, str(rec.get("name") or ""), body.name, body)
         job = _new_job(c, "install")
-        task = asyncio.create_task(_run_job(c, job, _install_job, fsr, rec["agentId"], body.name))
+        task = asyncio.create_task(_run_job(c, job, _install_job, c, argv, env, secrets, body.name))
         c.tasks.add(task)
         task.add_done_callback(c.tasks.discard)
         return {"job_id": job.job_id}

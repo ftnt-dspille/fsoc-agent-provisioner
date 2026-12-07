@@ -187,6 +187,16 @@
         <select id="catalogSelect" class="inline"><option value="">Loading catalog...</option></select>
         <button type="button" class="btn btn-primary btn-small" id="installBtn" disabled>Install on agent</button>
       </div>
+      <div id="installSsh" hidden>
+        <p class="muted">The connector is installed by running the agent installer's connector steps on the agent host over SSH. Only connectors installed on FortiSOC itself are listed: an agent gets its packages from there.</p>
+        <div class="row">
+          <input type="text" id="inst_agent_host" class="inline" placeholder="Agent host" autocomplete="off">
+          <input type="text" id="inst_ssh_user" class="inline" value="root" autocomplete="off" style="max-width:8em">
+          <input type="number" id="inst_ssh_port" class="inline" value="22" min="1" max="65535" style="max-width:6em">
+          <input type="password" id="inst_ssh_password" class="inline" placeholder="SSH password" autocomplete="new-password">
+          <input type="password" id="inst_sudo_password" class="inline" placeholder="sudo password (if different)" autocomplete="new-password">
+        </div>
+      </div>
       <div class="notice" id="jobNotice" hidden></div>
       <p class="muted">Removing a connector is not offered here: uninstalling from an agent that is offline does not work on FortiSOC. Remove it from the agent's page in FortiSOC when the agent is online.</p>
     </div>

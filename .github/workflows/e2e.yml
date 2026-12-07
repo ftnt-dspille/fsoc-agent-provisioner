@@ -26,7 +26,7 @@ on:
         description: "How to add them: re-run a fresh installer, or run the installer's connector commands directly"
         type: choice
         options: [installer, direct]
-        default: installer
+        default: direct
       inspect_connectors:
         description: "Print what the agent installed for those connectors"
         type: boolean
@@ -131,19 +131,12 @@ jobs:
       - name: Add connectors with the installer's own commands
         if: inputs.add_after != '' && inputs.add_method == 'direct'
         run: |
-          python3 tests/e2e/check_agent.py list "$AGENT_NAME" "$ADD_AFTER" "$RUNNER_TEMP/add.json"
-          # Piped, not docker cp: /tmp in the target is a tmpfs that docker cp can't see into.
-          docker exec -i e2e-target sh -c 'cat > /var/tmp/add.json' < "$RUNNER_TEMP/add.json"
-          docker exec e2e-target sh -c '
-            chown fortisoar /var/tmp/add.json
-            cd /opt/cyops-integrations &&
-            sudo -u fortisoar /opt/cyops-integrations/.env/bin/python integrations/manage.py install_connector --connectors_path /var/tmp/add.json 2>&1 | tail -n 15
-            echo "manage.py exit ${PIPESTATUS:-?}"
-            for n in $(python3 -c "import json;print(\" \".join(c[\"name\"]+\"_\"+c[\"version\"].replace(\".\",\"_\") for c in json.load(open(\"/var/tmp/add.json\"))))"); do
-              r=/opt/cyops/configs/integrations/connectors/$n/requirements.txt
-              [ -f "$r" ] && sudo -u fortisoar /opt/cyops-integrations/.env/bin/pip install -q -r "$r" && echo "pip ok for $n"
-            done'
-          python3 tests/e2e/check_agent.py live "$AGENT_NAME"
+          python3 provision_agent.py --remote --action add-connectors \
+            --fsoc-host "$FSOC_HOST" \
+            --agent-host 127.0.0.1 --agent-ssh-port 2222 --agent-ssh-user root \
+            --ssh-known-hosts "$RUNNER_TEMP/known_hosts" \
+            --agent-name "$AGENT_NAME" --connectors "$ADD_AFTER" \
+            --log-file "$RUNNER_TEMP/add.log"
 
       - name: Inspect installed connectors
         if: always() && inputs.inspect_connectors
