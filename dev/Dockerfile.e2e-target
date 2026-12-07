@@ -12,7 +12,8 @@ RUN dnf -y install systemd procps-ng iproute hostname tar gzip which sudo \
           /lib/systemd/system/sockets.target.wants/*initctl* \
           /lib/systemd/system/anaconda.target.wants/* && \
     systemctl enable sshd && \
-    printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/10-e2e.conf
+    # 00- sorts before Rocky's own 01-permitrootlogin.conf; sshd keeps the first value.
+    printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/00-e2e.conf
 
 VOLUME [ "/sys/fs/cgroup" ]
 EXPOSE 22

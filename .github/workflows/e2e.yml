@@ -64,6 +64,18 @@ jobs:
           ssh-keyscan -p 2222 127.0.0.1 > "$RUNNER_TEMP/known_hosts"
           test -s "$RUNNER_TEMP/known_hosts"
 
+      - name: SSH password login works
+        run: |
+          python3 - <<'PY'
+          import os, paramiko
+          c = paramiko.SSHClient()
+          c.load_host_keys(os.path.join(os.environ["RUNNER_TEMP"], "known_hosts"))
+          c.set_missing_host_key_policy(paramiko.RejectPolicy())
+          c.connect("127.0.0.1", port=2222, username="root", password=os.environ["AGENT_SSH_PASS"],
+                    allow_agent=False, look_for_keys=False, timeout=20)
+          print(c.exec_command("hostname; cat /etc/rocky-release")[1].read().decode())
+          PY
+
       - name: Provision the agent
         run: |
           python3 provision_agent.py --remote \
