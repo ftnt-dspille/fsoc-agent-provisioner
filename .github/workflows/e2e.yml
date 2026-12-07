@@ -138,6 +138,25 @@ jobs:
             --agent-name "$AGENT_NAME" --connectors "$ADD_AFTER" \
             --log-file "$RUNNER_TEMP/add.log"
 
+      - name: A connector FortiSOC doesn't have is refused before the agent is touched
+        if: inputs.add_after != '' && inputs.add_method == 'direct'
+        run: |
+          set +e
+          python3 provision_agent.py --remote --action add-connectors \
+            --fsoc-host "$FSOC_HOST" \
+            --agent-host 127.0.0.1 --agent-ssh-port 2222 --agent-ssh-user root \
+            --ssh-known-hosts "$RUNNER_TEMP/known_hosts" \
+            --agent-name "$AGENT_NAME" --connectors acronis \
+            --log-file "$RUNNER_TEMP/refuse.log" > "$RUNNER_TEMP/refuse.out" 2>&1
+          rc=$?
+          set -e
+          grep -E "ERROR|refus|not " "$RUNNER_TEMP/refuse.out" | head -5
+          test "$rc" -ne 0 || { echo "::error::acronis was not refused"; exit 1; }
+          if python3 tests/e2e/check_agent.py connectors "$AGENT_NAME" | grep -q acronis; then
+            echo "::error::an acronis record was created"; exit 1
+          fi
+          echo "refused (exit $rc), no acronis record"
+
       - name: Inspect installed connectors
         if: always() && inputs.inspect_connectors
         run: |
