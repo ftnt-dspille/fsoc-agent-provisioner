@@ -702,6 +702,7 @@ class AgentVM:
     known_hosts: str = ""     # OpenSSH known_hosts file; "" = ~/.ssh/known_hosts
     accept_new: bool = False  # --ssh-accept-new: trust an unseen host key once
     _client: Optional[paramiko.SSHClient] = None
+    _sudo_needs_pass: Optional[bool] = None
 
     def __post_init__(self):
         if not self.sudo_pass:
@@ -792,12 +793,21 @@ class AgentVM:
             if r:
                 display = display.replace(r, "<REDACTED>")
         log.debug("ssh%s$ %s", " sudo" if sudo else "", display[:240])
-        if sudo:
-            full = f"sudo -S -p '' bash -c {_sh_quote(cmd)}"
+        # sudo reads a password from stdin only when it has to ask for one. Root
+        # never needs sudo, and passwordless sudo never asks: in both cases a
+        # password line written to stdin would be prepended to input_data.
+        send_pass = False
+        if sudo and self.ssh_user != "root":
+            if self._sudo_needs_pass is None:
+                probe = self._client.exec_command("sudo -n true", timeout=20)[1]
+                self._sudo_needs_pass = probe.channel.recv_exit_status() != 0
+            send_pass = self._sudo_needs_pass
+            flag = "-S -p ''" if send_pass else "-n"
+            full = f"sudo {flag} bash -c {_sh_quote(cmd)}"
         else:
             full = cmd
         stdin, stdout, stderr = self._client.exec_command(full, timeout=timeout)
-        if sudo:
+        if send_pass:
             stdin.write(self.sudo_pass + "\n")
             stdin.flush()
         if input_data:
