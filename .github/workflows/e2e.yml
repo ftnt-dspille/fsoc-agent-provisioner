@@ -99,6 +99,19 @@ jobs:
       - name: The agent answers FortiSOC
         run: python3 tests/e2e/check_agent.py live "$AGENT_NAME"
 
+      - name: Agent diagnostics (on failure)
+        if: failure()
+        run: |
+          # Public logs: also mask the tenant's id prefix, which appears inside the
+          # agent's other hostnames (router, content host).
+          echo "::add-mask::${FSOC_HOST%%.*}"
+          docker exec e2e-target sh -c '
+            systemctl list-units --all --no-pager | grep -iE "cyops|agent|rabbit|postgres" ;
+            for f in $(find /var/log/cyops /opt/cyops/log* -name "*.log" -mmin -40 2>/dev/null | head -20); do
+              echo "=== $f"; grep -iE "error|fail|refused|ssl|timeout|denied|exception" "$f" | tail -15;
+            done ;
+            echo "=== /etc/hosts"; cat /etc/hosts' || true
+
       - name: Tear down
         if: always()
         run: |
