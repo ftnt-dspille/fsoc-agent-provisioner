@@ -1381,7 +1381,12 @@ def normalize_connectors(fsr: "FSRClient", connectors: list) -> list:
 
 def list_catalog_connectors(fsr: "FSRClient") -> list[dict]:
     """Connectors installed on the FSoC master -- the only ones the agent
-    installer can bundle. The default page size is 30; page_size lifts it."""
+    installer can bundle. The default page size is 30; page_size lifts it.
+
+    Checked end to end: an agent gets its connector packages from the main box.
+    A connector Content Hub offers but the main box hasn't installed, or a newer
+    version than the main box has, is never installed on the agent and leaves a
+    record stuck at "in-progress". Install it on the main box first."""
     resp = fsr._req("GET", "/api/integration/connectors/?format=json&page_size=1000",
                     expect=(200,))
     rows = resp.get("data", []) if isinstance(resp, dict) else []
