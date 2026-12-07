@@ -5,6 +5,7 @@
     check_agent.py gone   <agent-name>   # the agent record no longer exists
     check_agent.py delete <agent-name>   # safety net: delete leftover records by name
     check_agent.py connectors <agent-name>  # what FortiSOC records as installed on it
+    check_agent.py installer <agent-name> <extra,connectors> <out-file>  # re-run installer with more connectors
 
 Reads FSOC_HOST and FSOC_API_KEY from the environment. Uses the provisioner's
 own FortiSOC client, so it needs no extra packages.
@@ -38,6 +39,23 @@ def main() -> int:
             rows = rows.get("data", []) if isinstance(rows, dict) else rows
             for r in rows:
                 print(f"FortiSOC record: {r.get('name')} {r.get('version')} status={r.get('status')}")
+        return 0
+    if action == "installer":
+        # A fresh installer for the existing agent with extra connectors added,
+        # written 0600 (it holds the agent's private key; never upload it).
+        extra, out = sys.argv[3], sys.argv[4]
+        agent = agents(fsr, name)[0]
+        rows = fsr._req("POST", f"/api/integration/connector_details/?agent={agent['agentId']}&format=json",
+                        body={}, expect=(200,))
+        rows = rows.get("data", []) if isinstance(rows, dict) else rows
+        have = [{"name": r["name"], "version": r["version"]} for r in rows
+                if r.get("name") != pa.BRIDGE_CONNECTOR]
+        wanted = pa.normalize_connectors(fsr, have + [{"name": n} for n in extra.split(",") if n])
+        data = fsr.download_installer(agent["agentId"], connectors=wanted)
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        print("installer for", ", ".join(f"{c['name']}:{c['version']}" for c in wanted))
         return 0
     if action == "delete":
         for a in agents(fsr, name):

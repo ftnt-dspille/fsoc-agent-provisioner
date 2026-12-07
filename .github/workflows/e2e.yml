@@ -18,6 +18,10 @@ on:
         description: "Connectors to bake into the installer (name or name:version, comma-separated)"
         type: string
         default: ""
+      add_after:
+        description: "Connectors to add afterwards by re-running a fresh installer on the agent"
+        type: string
+        default: ""
       inspect_connectors:
         description: "Print what the agent installed for those connectors"
         type: boolean
@@ -43,6 +47,7 @@ jobs:
       AGENT_NAME: ci-e2e-${{ github.run_id }}-${{ github.run_attempt }}
       INSTALLER_TYPE: ${{ inputs.installer_type || 'bash' }}
       CONNECTORS: ${{ inputs.connectors || '' }}
+      ADD_AFTER: ${{ inputs.add_after || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -108,6 +113,15 @@ jobs:
 
       - name: The agent answers FortiSOC
         run: python3 tests/e2e/check_agent.py live "$AGENT_NAME"
+
+      - name: Add connectors by re-running the installer
+        if: inputs.add_after != ''
+        run: |
+          python3 tests/e2e/check_agent.py installer "$AGENT_NAME" "$ADD_AFTER" "$RUNNER_TEMP/again.bin"
+          docker cp "$RUNNER_TEMP/again.bin" e2e-target:/root/again.bin
+          rm -f "$RUNNER_TEMP/again.bin"
+          docker exec e2e-target sh -c 'chmod 600 /root/again.bin; bash /root/again.bin > /root/again.log 2>&1; echo "installer exit $?"; rm -f /root/again.bin; tail -n 5 /root/again.log | grep -viE "key|password"'
+          python3 tests/e2e/check_agent.py live "$AGENT_NAME"
 
       - name: Inspect installed connectors
         if: always() && inputs.inspect_connectors
