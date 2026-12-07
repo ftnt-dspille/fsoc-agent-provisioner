@@ -4,6 +4,7 @@
     check_agent.py live   <agent-name>   # heartbeat until it answers (exit 1 if not)
     check_agent.py gone   <agent-name>   # the agent record no longer exists
     check_agent.py delete <agent-name>   # safety net: delete leftover records by name
+    check_agent.py connectors <agent-name>  # what FortiSOC records as installed on it
 
 Reads FSOC_HOST and FSOC_API_KEY from the environment. Uses the provisioner's
 own FortiSOC client, so it needs no extra packages.
@@ -30,6 +31,14 @@ def main() -> int:
         left = agents(fsr, name)
         print(f"{name}: {'still present' if left else 'gone'}")
         return 1 if left else 0
+    if action == "connectors":
+        for a in agents(fsr, name):
+            rows = fsr._req("POST", f"/api/integration/connector_details/?agent={a['agentId']}&format=json",
+                            body={}, expect=(200,))
+            rows = rows.get("data", []) if isinstance(rows, dict) else rows
+            for r in rows:
+                print(f"FortiSOC record: {r.get('name')} {r.get('version')} status={r.get('status')}")
+        return 0
     if action == "delete":
         for a in agents(fsr, name):
             fsr.delete_agent(a["uuid"])

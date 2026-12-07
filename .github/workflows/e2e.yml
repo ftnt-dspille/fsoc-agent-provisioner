@@ -14,6 +14,14 @@ on:
         type: choice
         options: [bash, docker]
         default: bash
+      connectors:
+        description: "Connectors to bake into the installer (name or name:version, comma-separated)"
+        type: string
+        default: ""
+      inspect_connectors:
+        description: "Print what the agent installed for those connectors"
+        type: boolean
+        default: false
   schedule:
     - cron: "17 6 * * 1"
 
@@ -34,6 +42,7 @@ jobs:
       FSOC_API_KEY: ${{ secrets.FSOC_API_KEY }}
       AGENT_NAME: ci-e2e-${{ github.run_id }}-${{ github.run_attempt }}
       INSTALLER_TYPE: ${{ inputs.installer_type || 'bash' }}
+      CONNECTORS: ${{ inputs.connectors || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -94,10 +103,22 @@ jobs:
             --agent-host 127.0.0.1 --agent-ssh-port 2222 --agent-ssh-user root \
             --ssh-known-hosts "$RUNNER_TEMP/known_hosts" \
             --agent-name "$AGENT_NAME" --installer-type "$INSTALLER_TYPE" \
-            --tag source=ci-e2e --log-file "$RUNNER_TEMP/provision.log"
+            --tag source=ci-e2e --log-file "$RUNNER_TEMP/provision.log" \
+            ${CONNECTORS:+--connectors "$CONNECTORS"}
 
       - name: The agent answers FortiSOC
         run: python3 tests/e2e/check_agent.py live "$AGENT_NAME"
+
+      - name: Inspect installed connectors
+        if: always() && inputs.inspect_connectors
+        run: |
+          echo "::add-mask::${FSOC_HOST%%.*}"
+          docker exec e2e-target sh -c '
+            echo "=== connectors.json baked into the installer"; cat /opt/cyops/configs/integrations/agent/connectors.json; echo;
+            echo "=== connector folders on the agent"; ls /opt/cyops/configs/integrations/connectors/ 2>&1;
+            echo "=== connector lines in the install logs";
+            grep -ahiE "install_connector|connector|rpm|download" /var/log/cyops/agent-*.log /var/log/cyops/install/*.log 2>/dev/null | grep -viE "password|key" | tail -40' || true
+          python3 tests/e2e/check_agent.py connectors "$AGENT_NAME" || true
 
       - name: Agent diagnostics (on failure)
         if: failure()
