@@ -60,7 +60,10 @@ jobs:
           echo "AGENT_SSH_PASS=$AGENT_SSH_PASS" >> "$GITHUB_ENV"
           for i in $(seq 30); do docker exec e2e-target systemctl is-active sshd && break; sleep 2; done
           printf 'root:%s\n' "$AGENT_SSH_PASS" | docker exec -i e2e-target chpasswd
-          docker exec e2e-target sh -c 'getent shadow root | cut -d: -f2 | cut -c1-4' 
+          # Rocky ships /etc/shadow as 000; reading it then needs CAP_DAC_OVERRIDE, which the
+          # Ubuntu host's AppArmor profile for unix_chkpwd denies, so every password fails.
+          # Root reads a 0600 file without that capability.
+          docker exec e2e-target chmod 600 /etc/shadow
           # systemd creates /run/nologin at boot; systemd-user-sessions, which
           # removes it, isn't started in this trimmed image. PAM refuses logins while it exists.
           docker exec e2e-target rm -f /run/nologin
