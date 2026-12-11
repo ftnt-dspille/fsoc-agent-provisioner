@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Local copy of the first CI gate (tests.yml, job unit). Install with `make hooks`; the full gate is `make ci`.
+set -euo pipefail
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+py=".venv/bin/python"
+[ -x "$py" ] || { echo "pre-push: no .venv; run 'make venv'" >&2; exit 1; }
+echo "pre-push: pytest" >&2
+"$py" -m pytest -q || { echo "pre-push: tests failed (CI's unit job would too)" >&2; exit 1; }

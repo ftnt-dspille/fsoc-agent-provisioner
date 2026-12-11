@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# Newest push wins: a superseded run's result is moot once a newer commit is on the branch.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit:
     runs-on: ubuntu-24.04
