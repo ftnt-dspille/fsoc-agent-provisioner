@@ -21,4 +21,12 @@ ci: venv ## Everything tests.yml runs: pytest, the stdlib-only CLI check, the we
 	docker build -t fsoc-agent-provisioner .
 
 hooks: venv ## Install the pre-push hook (pytest, the first gate CI runs)
-	@d="$$(git rev-parse --git-path hooks)" && mkdir -p "$$d" && cp .githooks/pre-push "$$d/pre-push" && chmod +x "$$d/pre-push" && echo "pre-push hook installed: $$d/pre-push"
+	@src=.githooks/pre-push; \
+	g_raw="$$(git config --global core.hooksPath || true)"; \
+	case "$$g_raw" in "~"*) g="$$HOME$${g_raw#\~}";; *) g="$$g_raw";; esac; \
+	d="$$(git rev-parse --path-format=absolute --git-common-dir)/hooks"; \
+	if [ -n "$$g" ] && { [ "$$d" = "$$g" ] || { [ -d "$$g" ] && [ -d "$$d" ] && [ "$$(cd "$$g" && pwd -P)" = "$$(cd "$$d" && pwd -P)" ]; }; }; then \
+		echo "hooks: refusing: $$d is the global core.hooksPath ($$g); this target never writes there" >&2; exit 1; fi; \
+	mkdir -p "$$d" && \
+	if [ -e "$$d/pre-push" ] && ! cmp -s "$$src" "$$d/pre-push"; then mv "$$d/pre-push" "$$d/pre-push.previous" && echo "hooks: existing pre-push kept as $$d/pre-push.previous"; fi; \
+	cp "$$src" "$$d/pre-push" && chmod +x "$$d/pre-push" && echo "pre-push hook installed: $$d/pre-push"
